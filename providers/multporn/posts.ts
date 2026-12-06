@@ -10,6 +10,16 @@ const COMMON_HEADERS = {
 // Listings come in two layouts: /new and search use masonry .views-row cards,
 // while /comics, /games and /hentai_manga use a <table class="views-view-grid">
 // grid whose cells hold a <strong><a> title and an <a><img> cover. Parse both.
+//
+// Two traps found live (2026-11-18):
+// - Search results mix real comics with artist pages (/user_content/, /authors_comics/),
+//   category pages (/category*, /category_gay/, /category_hentai/), tag pages (/user_tags/)
+//   and games (/games/) — those rows have no cover and no readable pages, so they
+//   show up in the app as blank thumbnails that error on open. Only /comics/ and
+//   /hentai_manga/ links are real comics; everything else is skipped in push().
+// - /comics and /hentai_manga themselves are A-Z series indexes: every cell links
+//   to a series page, not a comic, so tapping any of them returned 0 pages.
+//   fetchIndexComics() opens each series page and lists the real comics inside.
 function parseCards($: any): Post[] {
   const posts: Post[] = [];
   const seen = new Set<string>();
@@ -33,6 +43,7 @@ function parseCards($: any): Post[] {
       poster: img,
       cover: img,
       provider: "multporn",
+      chapterCount: 1,
     });
   };
 
