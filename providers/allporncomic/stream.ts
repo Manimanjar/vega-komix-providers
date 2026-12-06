@@ -26,53 +26,69 @@ export async function getStream({
     ".wp-manga-chapter-img",
   ].join(", ");
 
-  $(imageSelectors).each((_, el) => {
-    const rawSrc = (
-      $(el).attr("data-src") ||
-      $(el).attr("data-lazy-src") ||
-      $(el).attr("data-full-url") ||
-      $(el).attr("data-original") ||
-      $(el).attr("src") ||
-      ""
-    ).trim();
+  const parseImages = ($doc: ReturnType<ProviderContext["cheerio"]["load"]>) => {
+    $doc(imageSelectors).each((_, el) => {
+      const rawSrc = (
+        $doc(el).attr("data-src") ||
+        $doc(el).attr("data-lazy-src") ||
+        $doc(el).attr("data-full-url") ||
+        $doc(el).attr("data-original") ||
+        $doc(el).attr("src") ||
+        ""
+      ).trim();
 
-    if (!rawSrc) return;
+      if (!rawSrc) return;
 
-    // Filter out tiny icons, logos, tracking pixels and placeholders
-    const lower = rawSrc.toLowerCase();
-    if (
-      lower.includes("1x1") ||
-      lower.includes("gravatar") ||
-      lower.includes("logo") ||
-      lower.includes("dflazy.jpg") ||
-      lower.endsWith(".svg") ||
-      lower.includes("spinner") ||
-      lower.includes("loading")
-    ) {
-      return;
-    }
+      const lower = rawSrc.toLowerCase();
+      if (
+        lower.includes("1x1") ||
+        lower.includes("gravatar") ||
+        lower.includes("logo") ||
+        lower.includes("dflazy.jpg") ||
+        lower.endsWith(".svg") ||
+        lower.includes("spinner") ||
+        lower.includes("loading")
+      ) {
+        return;
+      }
 
-    const cleanSrc = cleanThumbnailUrl(rawSrc);
-    if (!cleanSrc || seenUrls.has(cleanSrc)) return;
-    seenUrls.add(cleanSrc);
+      const cleanSrc = cleanThumbnailUrl(rawSrc);
+      if (!cleanSrc || seenUrls.has(cleanSrc)) return;
+      seenUrls.add(cleanSrc);
 
-    const fullUrl = cleanSrc.startsWith("//")
-      ? `https:${cleanSrc}`
-      : cleanSrc.startsWith("http")
-      ? cleanSrc
-      : `${BASE_URL}${cleanSrc.startsWith("/") ? "" : "/"}${cleanSrc}`;
+      const fullUrl = cleanSrc.startsWith("//")
+        ? `https:${cleanSrc}`
+        : cleanSrc.startsWith("http")
+        ? cleanSrc
+        : `${BASE_URL}${cleanSrc.startsWith("/") ? "" : "/"}${cleanSrc}`;
 
-    pages.push({
-      index: pages.length,
-      imageUrl: fullUrl,
-      headers: {
-        Referer: `${BASE_URL}/`,
-        Origin: BASE_URL,
-        "User-Agent":
-          "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
-      },
+      pages.push({
+        index: pages.length,
+        imageUrl: fullUrl,
+        headers: {
+          Referer: `${BASE_URL}/`,
+          Origin: BASE_URL,
+          "User-Agent":
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        },
+      });
     });
-  });
+  };
+
+  parseImages($);
+
+  if (pages.length === 0) {
+    const firstChapterHref = $(
+      "li.wp-manga-chapter a, .wp-manga-chapter a, .version-chap li a, .listing-chapters_wrap a",
+    )
+      .first()
+      .attr("href")
+      ?.trim();
+    if (firstChapterHref && firstChapterHref !== link) {
+      const chHtml = await fetchWithWafFallback(firstChapterHref, providerContext, signal, true);
+      parseImages(providerContext.cheerio.load(chHtml));
+    }
+  }
 
   return pages.map((page, index) => ({
     index,
