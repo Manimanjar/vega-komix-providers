@@ -30,8 +30,10 @@ export async function getPosts({
     const parts = filter.slice(6).split("|").map((s) => s.trim()).filter(Boolean);
     const seen = new Set<string>();
     const merged: Post[] = [];
-    for (const part of parts) {
-      const posts = await getPosts({ page, filter: part, signal, providerContext });
+    const results = await Promise.all(
+      parts.map((part) => getPosts({ page, filter: part, signal, providerContext }).catch(() => [] as Post[])),
+    );
+    for (const posts of results) {
       for (const post of posts) {
         if (!seen.has(post.link)) {
           seen.add(post.link);
