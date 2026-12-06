@@ -18,9 +18,10 @@ export async function getMeta({
     timeout: 15000,
   });
 
-  const $ = providerContext.cheerio.load(res.data);
+  const html = typeof res.data === "string" ? res.data : String(res.data);
+  const $ = providerContext.cheerio.load(html);
   const title = $("#page-title, h1").first().text().trim() || "Comic Gallery";
-  const imgEl = $(".field-name-field-images img, .field-items img").first();
+  const imgEl = $(".field-name-field-images img, .field-items img, table.views-view-grid img").first();
   let image = imgEl.attr("src") || imgEl.attr("data-src") || "";
   if (image.startsWith("//")) image = "https:" + image;
   else if (image.startsWith("/")) image = `${BASE_URL}${image}`;
@@ -46,6 +47,50 @@ export async function getMeta({
   });
   const tags = Array.from(tagSet);
 
+  const hasJuicebox = /configUrl["']?\s*[:=]/i.test(html);
+  const directLinks: {
+    id: string;
+    title: string;
+    chapterNumber: number;
+    link: string;
+    type: "comic";
+  }[] = [];
+
+  if (!hasJuicebox) {
+    const seenSubLinks = new Set<string>();
+    $("table.views-view-grid td").each((_, el) => {
+      const a =
+        $(el).find("strong a").first().length > 0
+          ? $(el).find("strong a").first()
+          : $(el).find("a").first();
+      const href = a.attr("href")?.trim() || "";
+      if (!href || !/^\/(comics|hentai_manga|pictures)\//.test(href)) return;
+      const subUrl = href.startsWith("http")
+        ? href
+        : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`;
+      if (subUrl === fullUrl || seenSubLinks.has(subUrl)) return;
+      seenSubLinks.add(subUrl);
+      const subTitle = a.text().trim() || `Chapter ${directLinks.length + 1}`;
+      directLinks.push({
+        id: String(directLinks.length + 1),
+        title: subTitle,
+        chapterNumber: directLinks.length + 1,
+        link: subUrl,
+        type: "comic",
+      });
+    });
+  }
+
+  if (directLinks.length === 0) {
+    directLinks.push({
+      id: "1",
+      title: title,
+      chapterNumber: 1,
+      link: fullUrl,
+      type: "comic",
+    });
+  }
+
   return {
     title,
     image,
@@ -57,36 +102,14 @@ export async function getMeta({
     author,
     rating,
     tags: tags.length > 0 ? tags : ["Western Comics"],
-    totalChapters: 1,
+    totalChapters: directLinks.length,
     linkList: [
       {
         title: "Chapters",
-        directLinks: [
-          {
-            id: "1",
-            title: title,
-            chapterNumber: 1,
-            link: fullUrl,
-            type: "comic",
-          },
-        ],
+        directLinks,
       },
     ],
-    chapters: [
-      {
-        id: "1",
-        title: title,
-        chapterNumber: 1,
-        link: fullUrl,
-      },
-    ],
-    episodes: [
-      {
-        id: "1",
-        title: title,
-        chapterNumber: 1,
-        link: fullUrl,
-      },
-    ],
+    chapters: directLinks,
+    episodes: directLinks,
   };
 }

@@ -24,6 +24,41 @@ export async function fetchWithWafFallback(
     ? targetUrl
     : `${BASE_URL}${targetUrl.startsWith("/") ? "" : "/"}${targetUrl}`;
 
+  const isCfChallenge = (html: string) =>
+    !html ||
+    html.includes("cf-browser-verification") ||
+    html.includes("challenge-running") ||
+    html.includes("Just a moment...") ||
+    html.includes("Enable JavaScript and cookies to continue");
+
+  const solveAndRetry = async (): Promise<string> => {
+    if (!providerContext.openWebView) {
+      throw new Error("Cloudflare verification required");
+    }
+    const solved = await providerContext.openWebView(fullUrl, {
+      title: "Verifying AllPornComic Access...",
+      description: "Please complete the verification challenge to continue.",
+      headers: BROWSER_HEADERS,
+      waitForCookie: "cf_clearance",
+      timeoutMs: 45000,
+    });
+    const solvedHtml = typeof solved?.data === "string" ? solved.data : "";
+    if (solvedHtml && !isCfChallenge(solvedHtml)) {
+      return solvedHtml;
+    }
+    const retryRes = await providerContext.axios.get(fullUrl, {
+      headers: {
+        ...BROWSER_HEADERS,
+        ...providerContext.commonHeaders,
+        ...(solved?.userAgent ? { "User-Agent": solved.userAgent } : {}),
+        ...(solved?.cookies ? { Cookie: solved.cookies } : {}),
+      },
+      signal,
+      timeout: 10000,
+    });
+    return typeof retryRes.data === "string" ? retryRes.data : String(retryRes.data);
+  };
+
   try {
     const res = await providerContext.axios.get(fullUrl, {
       headers: {
@@ -31,40 +66,20 @@ export async function fetchWithWafFallback(
         ...providerContext.commonHeaders,
       },
       signal,
-      timeout: 15000,
+      timeout: 9000,
     });
 
     const html = typeof res.data === "string" ? res.data : String(res.data);
-
-    const isChallenge =
-      html.includes("cf-browser-verification") ||
-      html.includes("challenge-running") ||
-      html.includes("Just a moment...") ||
-      html.includes("Enable JavaScript and cookies to continue");
-
-    if (isChallenge && allowWafDialog && providerContext.openWebView) {
-      const solved = await providerContext.openWebView(fullUrl, {
-        title: "Verifying AllPornComic Access...",
-        description: "Please complete the verification challenge to continue.",
-        timeoutMs: 45000,
-      });
-      return solved.data;
+    if (isCfChallenge(html) && allowWafDialog && providerContext.openWebView) {
+      return await solveAndRetry();
     }
 
     return html;
   } catch (err: any) {
     const status = err?.response?.status;
-    // Cloudflare also just drops connections (socket hang up / reset, no
-    // response at all) for blocked networks — treat a response-less failure
-    // as a possible WAF block too, so the WebView gets a chance to solve it.
     const noResponse = !err?.response;
     if ((status === 403 || status === 503 || noResponse) && allowWafDialog && providerContext.openWebView) {
-      const solved = await providerContext.openWebView(fullUrl, {
-        title: "Solving Cloudflare Verification...",
-        description: "Cloudflare challenge detected. Please wait while verification completes.",
-        timeoutMs: 45000,
-      });
-      return solved.data;
+      return await solveAndRetry();
     }
     throw err;
   }
@@ -126,11 +141,7 @@ export function parseMadaraPosts(
 
     const image = cleanThumbnailUrl(rawImg);
     const latestChapter = $(el).find(".list-chapter .chapter-item a").first().text().trim();
-    const rating = $(el).find(".score.total_votes").text().trim();
-    // Rating & chapter count as proper fields (user, 2026-11-18): the
-    // rating is the site's score (e.g. "4.5"), the chapter count is
-    // the number in the latest-chapter label (e.g. "Chapter 12" -> 12).
-    // cornerTag keeps showing the star so the card looks the same.
+    const rating = $(el).find(".score.total_votes, .score").first().text().trim();
     const ratingNum = rating ? parseFloat(rating) : NaN;
     const chapterMatch = latestChapter.match(/(\d+)/);
     const chapterCount = chapterMatch
@@ -144,7 +155,7 @@ export function parseMadaraPosts(
       poster: image,
       cover: image,
       tag: latestChapter || undefined,
-      cornerTag: rating ? `${rating}★` : "HD",
+      cornerTag: Number.isFinite(ratingNum) && ratingNum > 0 ? `${Math.round(ratingNum * 10) / 10}★` : undefined,
       provider: providerValue,
       rating: Number.isFinite(ratingNum) && ratingNum > 0 ? ratingNum : undefined,
       chapterCount,
@@ -183,40 +194,28 @@ export async function getPosts({
     targetUrl = `${BASE_URL}${baseFilter.startsWith("/") ? "" : "/"}${baseFilter}`;
   }
 
-  // Cloudflare blocks this site's API for many networks (403 on every
-  // request). The app's WAF WebView solves the challenge once (with the
-  // user's consent) and the cookies persist, so listings load after that.
-  // allowWafDialog was false here (and in meta/stream) which left the
-  // provider permanently dead whenever Cloudflare challenged.
   const html = await fetchWithWafFallback(targetUrl, providerContext, signal, true);
   const posts = parseMadaraPosts(html, providerContext.cheerio, "allporncomic");
   if (posts.length > 0) return posts;
 
-  // Genre/category fallback (user, 2026-11-18): the site's taxonomy is
-  // /porncomic-category/<slug>/, NOT /porncomic-genre/<slug>/ — the
-  // genre URLs redirect to the site's 404 page and the tag URLs
-  // redirect to the homepage, both returning 0 cards. Verified live
-  // 2026-11-18: Incest lives at /porncomic-category/inceste/ (1,701
-  // comics) and Family at /porncomic-category/familya/ (73 comics).
-  // The catalog now uses those URLs directly; this fallback catches
-  // any other genre filter that still comes back empty by retrying it
-  // under the category taxonomy, then by the site's own search.
-  const genreMatch = baseFilter.match(/^\/porncomic-genre\/([^/]+)\/?$/);
-  if (genreMatch && page <= 1) {
-    const catUrl = `${BASE_URL}/porncomic-category/${genreMatch[1]}/`;
-    try {
-      const catHtml = await fetchWithWafFallback(catUrl, providerContext, signal, true);
-      const catPosts = parseMadaraPosts(catHtml, providerContext.cheerio, "allporncomic");
-      if (catPosts.length > 0) return catPosts;
-    } catch {
-      // fall through to the search fallback below
+  const taxonomyMatch = baseFilter.match(/^\/porncomic-(?:genre|category|tag)\/([^/]+)\/?$/);
+  if (taxonomyMatch && page <= 1) {
+    const slug = taxonomyMatch[1];
+    if (!baseFilter.includes("/porncomic-category/")) {
+      try {
+        const catHtml = await fetchWithWafFallback(
+          `${BASE_URL}/porncomic-category/${slug}/`,
+          providerContext,
+          signal,
+          true,
+        );
+        const catPosts = parseMadaraPosts(catHtml, providerContext.cheerio, "allporncomic");
+        if (catPosts.length > 0) return catPosts;
+      } catch {}
     }
-    // Last resort: the site's own search for the slug — it matches
-    // titles, tags and descriptions, so incest/family comics surface
-    // even if neither archive URL exists.
     try {
       const searchHtml = await fetchWithWafFallback(
-        `${BASE_URL}/?s=${encodeURIComponent(genreMatch[1])}&post_type=wp-manga`,
+        `${BASE_URL}/?s=${encodeURIComponent(slug.replace(/-/g, " "))}&post_type=wp-manga`,
         providerContext,
         signal,
         true,
