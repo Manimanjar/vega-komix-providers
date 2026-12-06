@@ -77,7 +77,14 @@ export async function getMeta({
   const mangaId = parseMangaId(link);
   const url = `${BASE_API}/manga/${mangaId}?includes[]=cover_art&includes[]=author&includes[]=artist&includes[]=tag`;
 
-  const resData = await fetchMangaDexJson(url, providerContext);
+  const [metaOutcome, statsOutcome] = await Promise.allSettled([
+    fetchMangaDexJson(url, providerContext),
+    fetchMangaDexJson(`${BASE_API}/statistics/manga/${mangaId}`, providerContext),
+  ]);
+  if (metaOutcome.status === "rejected") {
+    throw metaOutcome.reason;
+  }
+  const resData = metaOutcome.value;
   const item = resData?.data;
   if (!item) {
     throw new Error(`Manga with ID ${mangaId} not found`);
@@ -110,22 +117,15 @@ export async function getMeta({
 
   // Real star rating & chapter count (user, 2026-11-18): the manga
   // response has no rating — the bayesian average (out of 10, as
-  // MangaDex shows it) lives on /statistics/manga. The old code put
-  // the content classification ("safe"/"erotica") in `rating`, which
-  // the app shows as a star badge — that was wrong, so it is now the
-  // real star rating. lastChapter is the total chapter count.
-  // Best-effort: a failed statistics call leaves rating unset.
+  // MangaDex shows it) lives on /statistics/manga. Best-effort: a
+  // failed statistics call leaves rating unset.
   let rating: string | undefined;
-  try {
-    const statsData = await fetchMangaDexJson(
-      `${BASE_API}/statistics/manga/${mangaId}`,
-      providerContext
-    );
-    const bayesian = statsData?.statistics?.[mangaId]?.rating?.bayesian;
+  if (statsOutcome.status === "fulfilled") {
+    const bayesian = statsOutcome.value?.statistics?.[mangaId]?.rating?.bayesian;
     if (typeof bayesian === "number" && bayesian > 0) {
       rating = String(Math.round(bayesian * 10) / 10);
     }
-  } catch {}
+  }
 
   const lastChapterRaw = attrs.lastChapter;
   const lastChapterNum =
