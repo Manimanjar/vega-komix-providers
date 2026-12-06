@@ -29,11 +29,10 @@ export async function getStream({
   const parseImages = ($doc: ReturnType<ProviderContext["cheerio"]["load"]>) => {
     $doc(imageSelectors).each((_, el) => {
       const rawSrc = (
-        $doc(el).attr("data-full-url") ||
-        $doc(el).attr("data-orig-file") ||
-        $doc(el).attr("data-original") ||
         $doc(el).attr("data-src") ||
         $doc(el).attr("data-lazy-src") ||
+        $doc(el).attr("data-full-url") ||
+        $doc(el).attr("data-original") ||
         $doc(el).attr("src") ||
         ""
       ).trim();

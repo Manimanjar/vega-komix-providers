@@ -1,5 +1,4 @@
 import { ProviderContext } from "../types";
-import { cleanHighResImageUrl } from "../cleanImage";
 import { BASE_URL } from "./posts";
 
 export async function getStream({
@@ -50,17 +49,12 @@ export async function getStream({
         });
 
         const xmlText = typeof xmlRes.data === "string" ? xmlRes.data : String(xmlRes.data);
-        const imageTagRegex = /<image\b([^>]*)>/gi;
-        let tagMatch: RegExpExecArray | null;
-        while ((tagMatch = imageTagRegex.exec(xmlText)) !== null) {
-          const attrs = tagMatch[1];
-          const linkMatch = attrs.match(/\blinkURL="([^"]+)"/i);
-          const imageMatch = attrs.match(/\bimageURL="([^"]+)"/i);
-          let imgUrl = (linkMatch?.[1] || imageMatch?.[1] || "").trim();
-          if (!imgUrl) continue;
+        const imgRegex = /(?:imageURL|linkURL)="([^"]+)"/g;
+        let m: RegExpExecArray | null;
+        while ((m = imgRegex.exec(xmlText)) !== null) {
+          let imgUrl = m[1];
           if (imgUrl.startsWith("//")) imgUrl = "https:" + imgUrl;
           else if (imgUrl.startsWith("/")) imgUrl = `${BASE_URL}${imgUrl}`;
-          imgUrl = cleanHighResImageUrl(imgUrl) || imgUrl;
 
           if (!seen.has(imgUrl)) {
             seen.add(imgUrl);
@@ -86,16 +80,10 @@ export async function getStream({
       $(
         ".jb-idx-thb img, .gallery-item img, .field-name-field-images img, .field-name-field-com-pages img, .field-name-field-img img, .node-comics .content img",
       ).each((_, el) => {
-        let raw =
-          $(el).attr("data-full-url") ||
-          $(el).attr("data-original") ||
-          $(el).attr("data-src") ||
-          $(el).attr("src") ||
-          "";
+        let raw = $(el).attr("data-src") || $(el).attr("data-original") || $(el).attr("src") || "";
         if (!raw || raw.includes("logo") || raw.endsWith(".svg")) return;
         if (raw.startsWith("//")) raw = "https:" + raw;
         else if (raw.startsWith("/")) raw = `${BASE_URL}${raw}`;
-        raw = cleanHighResImageUrl(raw);
         if (raw && !seen.has(raw)) {
           seen.add(raw);
           const idx = pages.length;

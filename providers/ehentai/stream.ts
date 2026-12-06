@@ -1,9 +1,6 @@
 import { ProviderContext } from "../types";
 import { BASE_URL } from "./posts";
 
-const DESKTOP_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-
 export async function getStream({
   link,
   signal,
@@ -17,7 +14,7 @@ export async function getStream({
   const fullUrl = link.startsWith("http") ? link : `${BASE_URL}${link.startsWith("/") ? "" : "/"}${link}`;
   const res = await providerContext.axios.get(fullUrl, {
     headers: {
-      "User-Agent": DESKTOP_UA,
+      "User-Agent": "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       Referer: `${BASE_URL}/`,
     },
@@ -49,7 +46,7 @@ export async function getStream({
         const pageIndex = i + idxInChunk;
         const pageRes = await providerContext.axios.get(vLink, {
           headers: {
-            "User-Agent": DESKTOP_UA,
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
             Referer: fullUrl,
           },
           timeout: 12000,
@@ -70,7 +67,7 @@ export async function getStream({
           type: "image",
           headers: {
             Referer: fullUrl,
-            "User-Agent": DESKTOP_UA,
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
           },
         });
       }
