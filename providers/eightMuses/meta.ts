@@ -68,15 +68,28 @@ export async function getMeta({
     }
   }
 
-  // Genres / keywords
-  const tags: string[] = [];
+  // Rating extraction from embedded Next.js state
+  const jsonRatingMatch = html.match(/"rating":([\d.]+)/);
+  const ratingNum = jsonRatingMatch ? parseFloat(jsonRatingMatch[1]) : NaN;
+  const rating =
+    Number.isFinite(ratingNum) && ratingNum > 0
+      ? String(Math.round(ratingNum * 10) / 10)
+      : undefined;
+
+  // Genres / tags (combine DOM /tag/ links and meta keywords, deduplicated)
+  const tagSet = new Set<string>();
+  $('a[href^="/tag/"]').each((_, el) => {
+    const t = $(el).text().trim();
+    if (t) tagSet.add(t);
+  });
   const kw = $('meta[name="keywords"]').attr("content");
   if (kw) {
     kw.split(",")
       .map((t) => t.trim())
       .filter((t) => t && !t.includes("8Muse") && !t.includes("free online"))
-      .forEach((t) => tags.push(t));
+      .forEach((t) => tagSet.add(t));
   }
+  const tags = Array.from(tagSet);
 
   return {
     title,
@@ -87,6 +100,7 @@ export async function getMeta({
     imdbId: "",
     type: "comic",
     author,
+    rating,
     tags,
     totalChapters: 1,
     linkList: [

@@ -25,11 +25,26 @@ export async function getMeta({
   if (image.startsWith("//")) image = "https:" + image;
   else if (image.startsWith("/")) image = `${BASE_URL}${image}`;
 
-  const tags: string[] = [];
-  $(".field-name-field-tags a, .field-name-field-artist a, .field-name-field-characters a").each((_, el) => {
+  const author =
+    $(".field-name-field-author a").first().text().trim() ||
+    $(".field-name-field-artist a").first().text().trim() ||
+    undefined;
+
+  const avgText = $(".fivestar-summary .average-rating span").first().text().trim();
+  const avgNum = avgText ? parseFloat(avgText) : NaN;
+  const rating =
+    Number.isFinite(avgNum) && avgNum > 0
+      ? String(Math.round(avgNum * 10) / 10)
+      : undefined;
+
+  const tagSet = new Set<string>();
+  $(
+    ".field-name-field-category a, .field-name-field-tags a, .field-name-field-user-tags a, .field-name-field-characters a, .field-name-field-com-group a",
+  ).each((_, el) => {
     const t = $(el).text().trim();
-    if (t) tags.push(t);
+    if (t) tagSet.add(t);
   });
+  const tags = Array.from(tagSet);
 
   return {
     title,
@@ -39,7 +54,9 @@ export async function getMeta({
     synopsis: `Read ${title} in full color.`,
     imdbId: fullUrl,
     type: "comic",
-    tags: tags.length > 0 ? tags : ["Western Comics", "Games"],
+    author,
+    rating,
+    tags: tags.length > 0 ? tags : ["Western Comics"],
     totalChapters: 1,
     linkList: [
       {

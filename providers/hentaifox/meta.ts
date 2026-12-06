@@ -25,14 +25,25 @@ export async function getMeta({
   if (image.startsWith("//")) image = "https:" + image;
   else if (image.startsWith("/")) image = `${BASE_URL}${image}`;
 
-  const tags: string[] = [];
-  $(".tag_list li a, .tag_btn").each((_, el) => {
-    // .tag_btn contains a count badge span ("webtoon 2094"); strip it so the
-    // tag is just the name.
+  const author =
+    $(".artists a, .groups a")
+      .first()
+      .clone()
+      .find(".t_badge")
+      .remove()
+      .end()
+      .text()
+      .trim() || undefined;
+
+  const tagSet = new Set<string>();
+  $(
+    ".tags a, .categories a, .parodies a, .characters a, .tag_list li a, .tag_btn",
+  ).each((_, el) => {
     const $el = $(el);
     const t = $el.clone().find(".t_badge").remove().end().text().trim();
-    if (t) tags.push(t);
+    if (t) tagSet.add(t);
   });
+  const tags = Array.from(tagSet);
 
   return {
     title,
@@ -42,6 +53,7 @@ export async function getMeta({
     synopsis: `Full comic gallery from ${title}.`,
     imdbId: fullUrl,
     type: "comic",
+    author,
     tags: tags.length > 0 ? tags : ["Doujinshi", "Manga"],
     totalChapters: 1,
     linkList: [

@@ -36,6 +36,10 @@ export function parse8MusesHtml(
         }
 
         const postImg = cover || `${BASE_URL}/api/legacy-media/${item.id}/cover`;
+        const itemRating =
+          typeof item.rating === "number" && item.rating > 0
+            ? Math.round(item.rating * 10) / 10
+            : undefined;
         posts.push({
           title: item.title,
           link: `${BASE_URL}/g/${item.id}`,
@@ -43,10 +47,10 @@ export function parse8MusesHtml(
           poster: postImg,
           cover: postImg,
           tag: item.pages ? `${item.pages}P` : undefined,
-          cornerTag: item.author || "8Muses",
+          cornerTag: itemRating ? `${itemRating}★` : item.author || "8Muses",
+          rating: itemRating,
           provider: "eightMuses",
-          // Each album is a single album = 1 chapter. 8Muses shows no
-          // star rating or view count, so those stay unset (2026-11-18).
+          // Each album is a single album = 1 chapter.
           chapterCount: 1,
         });
       }

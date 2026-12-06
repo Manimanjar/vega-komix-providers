@@ -25,11 +25,24 @@ export async function getMeta({
   if (image.startsWith("//")) image = "https:" + image;
   else if (image.startsWith("/")) image = `${BASE_URL}${image}`;
 
-  const tags: string[] = [];
-  $('a[rel="category tag"], a[rel="tag"]').each((_, el) => {
+  const tagSet = new Set<string>();
+  $(
+    'a[rel="category tag"], a[rel="tag"], .entry-categories a, .entry-tags a, .post-tags a, .cat-links a, .tags-links a, article a[href*="/category/"], article a[href*="/tag/"]',
+  ).each((_, el) => {
     const t = $(el).text().trim();
-    if (t) tags.push(t);
+    if (t) tagSet.add(t);
   });
+  const tags = Array.from(tagSet);
+
+  const ratingText = $(".post-ratings strong, .post-rating .score, .rating-score")
+    .first()
+    .text()
+    .trim();
+  const ratingNum = ratingText ? parseFloat(ratingText) : NaN;
+  const rating =
+    Number.isFinite(ratingNum) && ratingNum > 0
+      ? String(Math.round(ratingNum * 10) / 10)
+      : undefined;
 
   return {
     title,
@@ -39,6 +52,7 @@ export async function getMeta({
     synopsis: `Read complete comic of ${title}.`,
     imdbId: fullUrl,
     type: "comic",
+    rating,
     tags: tags.length > 0 ? tags : ["Western", "3D Comics"],
     totalChapters: 1,
     linkList: [

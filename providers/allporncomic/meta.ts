@@ -67,11 +67,12 @@ export async function getMeta({
     views = Math.round(n);
   });
 
-  const tags: string[] = [];
-  $(".genres-content a").each((_, el) => {
+  const tagSet = new Set<string>();
+  $(".genres-content a, .tags-content a").each((_, el) => {
     const t = $(el).text().trim();
-    if (t) tags.push(t);
+    if (t) tagSet.add(t);
   });
+  const tags = Array.from(tagSet);
 
   // Extract chapters from list
   const chapters: { id?: string; title: string; link: string; chapterNumber?: number }[] = [];

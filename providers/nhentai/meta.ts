@@ -31,9 +31,12 @@ export async function getMeta({
     typeof data.cover === "string" ? data.cover : data.cover?.path || data.thumbnail?.path || "";
   const image = coverPath ? `${THUMB_HOST}/${coverPath.replace(/^\/+/, "")}` : "";
 
-  const tags: string[] = Array.isArray(data.tags)
-    ? data.tags.map((t: any) => t.name).filter(Boolean)
-    : [];
+  const tagSet = new Set<string>(
+    Array.isArray(data.tags)
+      ? data.tags.map((t: any) => t.name).filter(Boolean)
+      : [],
+  );
+  const tags = Array.from(tagSet);
   const artists: string[] = Array.isArray(data.tags)
     ? data.tags.filter((t: any) => t.type === "artist").map((t: any) => t.name)
     : [];
@@ -54,6 +57,7 @@ export async function getMeta({
     synopsis: synopsisParts.join(" "),
     imdbId: id,
     type: "comic",
+    author: artists[0] || undefined,
     tags,
     cast: artists,
     totalChapters: 1,
