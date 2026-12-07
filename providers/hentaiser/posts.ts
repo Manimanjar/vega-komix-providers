@@ -40,9 +40,8 @@ export async function getPosts({
           merged.push(post);
         }
       }
-      if (merged.length >= 72) break;
     }
-    return merged.slice(0, 72);
+    return merged;
   }
   const queryParam = filter || "sort=views";
   const url = `${BASE_API}/books?${queryParam}&page=${page}`;
