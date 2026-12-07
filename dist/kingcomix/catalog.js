@@ -1,4 +1,4 @@
 // @vega-provider kingcomix
-// @vega-version 1.3.0
+// @vega-version 1.3.1
 
 "use strict";var a=Object.defineProperty;var o=Object.getOwnPropertyDescriptor;var s=Object.getOwnPropertyNames;var c=Object.prototype.hasOwnProperty;var f=(e,t)=>{for(var i in t)a(e,i,{get:t[i],enumerable:!0})},m=(e,t,i,l)=>{if(t&&typeof t=="object"||typeof t=="function")for(let r of s(t))!c.call(e,r)&&r!==i&&a(e,r,{get:()=>t[r],enumerable:!(l=o(t,r))||l.enumerable});return e};var g=e=>m(a({},"__esModule",{value:!0}),e);var p={};f(p,{catalog:()=>n});module.exports=g(p);var n=[{title:"Latest Comics",filter:"/"},{title:"Incest",filter:"search:mother|sister"},{title:"Family",filter:"search:family"},{title:"Popular",filter:"/?sort=popular"},{title:"Hentai Manga",filter:"/category/xxxx-manga-hentai/"},{title:"Furry",filter:"/category/furry-porn-comics/"}];0&&(module.exports={catalog});
