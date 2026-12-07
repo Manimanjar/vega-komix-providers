@@ -8,6 +8,6 @@ export const catalog: CatalogList = [
   // The old /category/western/ and /category/3d-comics/ both 404; the site's
   // real categories are franchise-based. Hentai Manga and Furry are the
   // largest real ones on the site.
-  { title: "Hentai Manga", filter: "/category/hentai-manga_porno/" },
+  { title: "Hentai Manga", filter: "/category/xxxx-manga-hentai/" },
   { title: "Furry", filter: "/category/furry-porn-comics/" },
 ];
