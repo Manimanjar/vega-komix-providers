@@ -21,10 +21,13 @@ export function parse8MusesHtml(
   const posts: Post[] = [];
   const seenIds = new Set<string>();
 
-  // 1. Primary Strategy: Extract Next.js embedded state JSON objects
+  // 1. Primary Strategy: Extract Next.js embedded state JSON objects (handles RSC escaped quotes)
+  const normalizedHtml = html.includes('\\"id\\":\\"')
+    ? html.replace(/\\"/g, '"')
+    : html;
   const jsonRegex = /\{"id":"(\d+)","slug":"([^"]+)","title":"([^"]+)"[^}]*\}/g;
   let match: RegExpExecArray | null;
-  while ((match = jsonRegex.exec(html)) !== null) {
+  while ((match = jsonRegex.exec(normalizedHtml)) !== null) {
     try {
       const item = JSON.parse(match[0]);
       if (item && item.id && !seenIds.has(String(item.id))) {
@@ -40,6 +43,12 @@ export function parse8MusesHtml(
           typeof item.rating === "number" && item.rating > 0
             ? Math.round(item.rating * 10) / 10
             : undefined;
+        const itemChapters =
+          typeof item.chapters === "number" && item.chapters > 0
+            ? item.chapters
+            : typeof item.pages === "number" && item.pages > 0
+            ? 1
+            : 1;
         posts.push({
           title: item.title,
           link: `${BASE_URL}/g/${item.id}`,
@@ -49,9 +58,9 @@ export function parse8MusesHtml(
           tag: item.pages ? `${item.pages}P` : undefined,
           cornerTag: itemRating ? `${itemRating}★` : item.author || "8Muses",
           rating: itemRating,
+          views: typeof item.views === "number" ? item.views : undefined,
           provider: "eightMuses",
-          // Each album is a single album = 1 chapter.
-          chapterCount: 1,
+          chapterCount: itemChapters,
         });
       }
     } catch {}

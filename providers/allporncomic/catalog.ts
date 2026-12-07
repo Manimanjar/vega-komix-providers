@@ -37,27 +37,27 @@ export const catalog: CatalogList = [
 export const genres: CatalogList = [
   {
     title: "3D Adult Comics",
-    filter: "/porncomic-category/3d/",
+    filter: "/porncomic-genre/3d/",
   },
   {
     title: "Western Porn Comics",
-    filter: "/porncomic-category/western/",
+    filter: "/porncomic-genre/western/",
   },
   {
     title: "Hentai Manga",
-    filter: "/porncomic-category/hentai-manga/",
+    filter: "/porncomic-genre/hentai-manga/",
   },
   {
     title: "Parody Comics",
-    filter: "/porncomic-category/parody/",
+    filter: "/porncomic-genre/parody/",
   },
   {
     title: "Big Breasts",
-    filter: "/porncomic-category/big-breasts/",
+    filter: "/porncomic-genre/big-breasts/",
   },
   {
     title: "MILF",
-    filter: "/porncomic-category/milf/",
+    filter: "/porncomic-genre/milf/",
   },
   {
     title: "Incest",

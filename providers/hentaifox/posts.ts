@@ -95,9 +95,8 @@ export async function getPosts({
             merged.push(post);
           }
         }
-        if (merged.length >= 60) break;
       }
-      return merged.slice(0, 60);
+      return merged;
     }
     return await fetchList(listUrl(filter, page), signal, providerContext);
   } catch {

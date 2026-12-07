@@ -58,13 +58,9 @@ export async function getMeta({
 
   if (!hasJuicebox) {
     const seenSubLinks = new Set<string>();
-    $("table.views-view-grid td").each((_, el) => {
-      const a =
-        $(el).find("strong a").first().length > 0
-          ? $(el).find("strong a").first()
-          : $(el).find("a").first();
+    const addSubLink = (a: any) => {
       const href = a.attr("href")?.trim() || "";
-      if (!href || !/^\/(comics|hentai_manga|pictures)\//.test(href)) return;
+      if (!href || !/^\/(?:(?:comics|hentai_manga|manga|hentai|pictures)\/|mp\d+)/.test(href)) return;
       const subUrl = href.startsWith("http")
         ? href
         : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`;
@@ -78,6 +74,14 @@ export async function getMeta({
         link: subUrl,
         type: "comic",
       });
+    };
+
+    $("table.views-view-grid td, .views-row").each((_, el) => {
+      const a =
+        $(el).find("strong a").first().length > 0
+          ? $(el).find("strong a").first()
+          : $(el).find("a").first();
+      addSubLink(a);
     });
   }
 

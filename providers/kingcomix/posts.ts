@@ -113,9 +113,8 @@ export async function getPosts({
             merged.push(post);
           }
         }
-        if (merged.length >= 48) break;
       }
-      return merged.slice(0, 48);
+      return merged;
     }
     const url = page > 1
       ? (filter.includes("?") ? `${BASE_URL}${filter}&paged=${page}` : `${BASE_URL}${filter}page/${page}/`)

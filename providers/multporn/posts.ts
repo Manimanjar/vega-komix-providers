@@ -25,9 +25,9 @@ function parseCards($: any): Post[] {
   const seen = new Set<string>();
   const push = (title: string, href: string, cover: string) => {
     if (!href) return;
-    // Real comics and series live under /comics/, /hentai_manga/, and /pictures/.
+    // Real comics and series live under /comics/, /hentai_manga/, /manga/, /hentai/, /pictures/, or /mp<id>.
     // Skip artist, category, tag, and game pages.
-    if (!/^\/(comics|hentai_manga|pictures)\//.test(href)) return;
+    if (!/^\/(?:(?:comics|hentai_manga|manga|hentai|pictures)\/|mp\d+)/.test(href)) return;
     const fullLink = href.startsWith("http")
       ? href
       : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`;

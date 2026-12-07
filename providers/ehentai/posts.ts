@@ -273,9 +273,8 @@ export async function getPosts({
             merged.push(post);
           }
         }
-        if (merged.length >= 50) break;
       }
-      return merged.slice(0, 50);
+      return merged;
     }
     return await fetchCursorPage(
       `f:${encodeURIComponent(filter)}`,
