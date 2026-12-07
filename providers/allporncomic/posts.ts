@@ -141,7 +141,7 @@ export function parseMadaraPosts(
 
     const image = cleanThumbnailUrl(rawImg);
     const latestChapter = $(el).find(".list-chapter .chapter-item a").first().text().trim();
-    const rating = $(el).find(".score.total_votes, .score").first().text().trim();
+    const rating = $(el).find(".mdr-cg-rate, .score.total_votes, .score").first().text().trim();
     const ratingNum = rating ? parseFloat(rating) : NaN;
     const chapterMatch = latestChapter.match(/(\d+)/);
     const chapterCount = chapterMatch
@@ -199,27 +199,25 @@ export async function getPosts({
   if (posts.length > 0) return posts;
 
   const taxonomyMatch = baseFilter.match(/^\/porncomic-(?:genre|category|tag)\/([^/]+)\/?$/);
-  if (taxonomyMatch && page <= 1) {
+  if (taxonomyMatch) {
     const slug = taxonomyMatch[1];
     if (!baseFilter.includes("/porncomic-category/")) {
       try {
-        const catHtml = await fetchWithWafFallback(
-          `${BASE_URL}/porncomic-category/${slug}/`,
-          providerContext,
-          signal,
-          true,
-        );
+        const catUrl =
+          page > 1
+            ? `${BASE_URL}/porncomic-category/${slug}/page/${page}/`
+            : `${BASE_URL}/porncomic-category/${slug}/`;
+        const catHtml = await fetchWithWafFallback(catUrl, providerContext, signal, true);
         const catPosts = parseMadaraPosts(catHtml, providerContext.cheerio, "allporncomic");
         if (catPosts.length > 0) return catPosts;
       } catch {}
     }
     try {
-      const searchHtml = await fetchWithWafFallback(
-        `${BASE_URL}/?s=${encodeURIComponent(slug.replace(/-/g, " "))}&post_type=wp-manga`,
-        providerContext,
-        signal,
-        true,
-      );
+      const searchFallbackUrl =
+        page > 1
+          ? `${BASE_URL}/page/${page}/?s=${encodeURIComponent(slug.replace(/-/g, " "))}&post_type=wp-manga`
+          : `${BASE_URL}/?s=${encodeURIComponent(slug.replace(/-/g, " "))}&post_type=wp-manga`;
+      const searchHtml = await fetchWithWafFallback(searchFallbackUrl, providerContext, signal, true);
       return parseMadaraPosts(searchHtml, providerContext.cheerio, "allporncomic");
     } catch {
       return posts;
