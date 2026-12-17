@@ -1,77 +1,98 @@
 import { PageImage, ProviderContext } from "../types";
 import { BASE_URL, COMMON_HEADERS } from "./posts";
+import { resolveUrl, retryRequest } from "../http";
+import { throwProviderError } from "../providerErrors";
+
+const MAX_GALLERY_PAGES = 10000;
 
 export async function getStream({
   link,
+  signal,
   providerContext,
 }: {
   link: string;
   type?: string;
   signal?: AbortSignal;
   providerContext: ProviderContext;
-  isDownload?: boolean;
 }): Promise<any[]> {
-  const fullUrl = link.startsWith("http")
-    ? link
-    : `${BASE_URL}${link.startsWith("/") ? "" : "/"}${link}`;
+  try {
+    const fullUrl = resolveUrl(link, BASE_URL);
+    const idMatch = fullUrl.match(/\/g\/(\d+)/);
+    if (!idMatch) throw new Error(`Invalid 8Muses gallery link: ${link}`);
+    const id = idMatch[1];
 
-  const idMatch = fullUrl.match(/\/g\/(\d+)/);
-  const id = idMatch ? idMatch[1] : "";
-
-  // Check if pages count was passed in URL query parameter
-  const urlObj = new URL(fullUrl);
-  let totalPages = parseInt(urlObj.searchParams.get("pages") || "0", 10);
-
-  // If pages not passed in query, fetch details page to read page count
-  if (!totalPages || totalPages <= 0) {
+    let totalPages = 0;
     try {
-      const res = await providerContext.axios.get(fullUrl, {
-        headers: {
-          ...COMMON_HEADERS,
-          ...providerContext.commonHeaders,
-        },
-        timeout: 15000,
-      });
-      const html = typeof res.data === "string" ? res.data : String(res.data);
-      const jsonPagesMatch = html.match(/"pages":(\d+)/);
+      const urlObj = new URL(fullUrl);
+      const rawPages = urlObj.searchParams.get("pages");
+      if (rawPages != null && rawPages.trim() !== "") {
+        if (!/^\d+$/.test(rawPages.trim())) {
+          throw new Error(`Invalid 8Muses pages parameter: ${rawPages}`);
+        }
+        totalPages = parseInt(rawPages.trim(), 10);
+      }
+    } catch (error: any) {
+      if (error?.message?.startsWith("Invalid 8Muses")) throw error;
+      throw new Error(`Invalid 8Muses URL: ${link}`);
+    }
+
+    // If pages not passed in query, fetch details page to read the real count.
+    if (!totalPages || totalPages <= 0) {
+      const res = await retryRequest(
+        () =>
+          providerContext.axios.get(fullUrl, {
+            headers: {
+              ...COMMON_HEADERS,
+              ...providerContext.commonHeaders,
+            },
+            signal,
+            timeout: 15000,
+          }),
+        { signal, retries: 1 },
+      );
+      const html = typeof res.data === "string" ? res.data : String(res.data ?? "");
+      if (!html.trim()) throw new Error(`8Muses returned an empty gallery page for ${fullUrl}`);
+      const jsonPagesMatch = html.match(/"pages"\s*:\s*(\d+)/i);
       if (jsonPagesMatch) {
         totalPages = parseInt(jsonPagesMatch[1], 10);
       } else {
         const textMatch = html.match(/(\d+)\s+pages?/i);
-        if (textMatch) {
-          totalPages = parseInt(textMatch[1], 10);
-        }
+        if (textMatch) totalPages = parseInt(textMatch[1], 10);
       }
-    } catch {}
-  }
+    }
 
-  // Fallback to reasonable minimum if detection failed
-  if (!totalPages || totalPages <= 0) {
-    totalPages = 10;
-  }
+    if (!Number.isSafeInteger(totalPages) || totalPages <= 0) {
+      throw new Error(`Could not determine the page count for 8Muses gallery ${id}`);
+    }
+    if (totalPages > MAX_GALLERY_PAGES) {
+      throw new Error(`Unreasonable 8Muses gallery page count: ${totalPages}`);
+    }
 
-  const pages: PageImage[] = [];
-  for (let i = 1; i <= totalPages; i++) {
-    pages.push({
-      index: i - 1,
-      imageUrl: `${BASE_URL}/api/legacy-media/${id}/${i}`,
-      headers: {
-        Referer: `${BASE_URL}/`,
-        Origin: BASE_URL,
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-      },
-    });
-  }
+    const pages: PageImage[] = [];
+    for (let i = 1; i <= totalPages; i++) {
+      pages.push({
+        index: i - 1,
+        imageUrl: resolveUrl(`${BASE_URL}/api/legacy-media/${id}/${i}`, BASE_URL),
+        headers: {
+          Referer: `${BASE_URL}/`,
+          Origin: BASE_URL,
+          "User-Agent": COMMON_HEADERS["User-Agent"],
+        },
+      });
+    }
 
-  return pages.map((page, index) => ({
-    index,
-    server: `8Muses Page ${index + 1}`,
-    link: page.imageUrl,
-    imageUrl: page.imageUrl,
-    type: "image",
-    headers: page.headers,
-  }));
+    return pages.map((page, index) => ({
+      index: page.index,
+      server: `8Muses Page ${index + 1}`,
+      link: page.imageUrl,
+      imageUrl: page.imageUrl,
+      type: "image",
+      headers: page.headers,
+    }));
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("8Muses", "getStream", error);
+  }
 }
 
 export const getPages = getStream;

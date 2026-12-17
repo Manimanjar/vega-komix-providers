@@ -1,4 +1,12 @@
 import { Post, ProviderContext } from "../types";
+import {
+  extractChapterNumber,
+  isAbortError,
+  pickImageSource,
+  resolveUrl,
+  throwIfAborted,
+} from "../http";
+import { throwProviderError } from "../providerErrors";
 
 export const BASE_URL = "https://allporncomic.com";
 
@@ -12,7 +20,9 @@ export const BROWSER_HEADERS = {
 };
 
 /**
- * Fetch HTML with automatic Cloudflare WAF challenge fallback via WebView
+ * Fetch HTML with an optional Cloudflare WAF challenge fallback via WebView.
+ * Timeouts, network failures and aborted requests are never mistaken for a
+ * WAF challenge, and a retried response is revalidated before being returned.
  */
 export async function fetchWithWafFallback(
   targetUrl: string,
@@ -20,73 +30,112 @@ export async function fetchWithWafFallback(
   signal?: AbortSignal,
   allowWafDialog = false,
 ): Promise<string> {
-  const fullUrl = targetUrl.startsWith("http")
-    ? targetUrl
-    : `${BASE_URL}${targetUrl.startsWith("/") ? "" : "/"}${targetUrl}`;
+  const fullUrl = resolveUrl(targetUrl, BASE_URL);
+  throwIfAborted(signal);
 
-  const isCfChallenge = (html: string) =>
-    !html ||
-    html.includes("cf-browser-verification") ||
-    html.includes("challenge-running") ||
-    html.includes("Just a moment...") ||
-    html.includes("Enable JavaScript and cookies to continue");
+  const isCfChallenge = (html: string): boolean => {
+    if (!html || !html.trim()) return false;
+    return (
+      html.includes("cf-browser-verification") ||
+      html.includes("challenge-running") ||
+      html.includes("Just a moment...") ||
+      html.includes("Enable JavaScript and cookies to continue") ||
+      html.includes("cf-turnstile") ||
+      html.includes("__cf_chl_")
+    );
+  };
+
+  const request = async (
+    extraHeaders: Record<string, string> = {},
+  ): Promise<string> => {
+    const res = await providerContext.axios.get(fullUrl, {
+      headers: {
+        ...BROWSER_HEADERS,
+        ...providerContext.commonHeaders,
+        ...extraHeaders,
+      },
+      signal,
+      timeout: 12000,
+    });
+    const html =
+      typeof res.data === "string" ? res.data : String(res.data ?? "");
+    if (!html.trim()) {
+      throw new Error(`AllPornComic returned an empty response for ${fullUrl}`);
+    }
+    return html;
+  };
 
   const solveAndRetry = async (): Promise<string> => {
-    if (!providerContext.openWebView) {
-      throw new Error("Cloudflare verification required");
-    }
+    throwIfAborted(signal);
     const solved = await providerContext.openWebView(fullUrl, {
       title: "Verifying AllPornComic Access...",
       description: "Please complete the verification challenge to continue.",
       headers: BROWSER_HEADERS,
       waitForCookie: "cf_clearance",
       timeoutMs: 45000,
+      signal,
     });
+    throwIfAborted(signal);
     const solvedHtml = typeof solved?.data === "string" ? solved.data : "";
-    if (solvedHtml && !isCfChallenge(solvedHtml)) {
+    if (solvedHtml.trim() && !isCfChallenge(solvedHtml)) {
       return solvedHtml;
     }
-    const retryRes = await providerContext.axios.get(fullUrl, {
-      headers: {
-        ...BROWSER_HEADERS,
-        ...providerContext.commonHeaders,
-        ...(solved?.userAgent ? { "User-Agent": solved.userAgent } : {}),
-        ...(solved?.cookies ? { Cookie: solved.cookies } : {}),
-      },
-      signal,
-      timeout: 10000,
+    const retryHtml = await request({
+      ...(solved?.userAgent ? { "User-Agent": solved.userAgent } : {}),
+      ...(solved?.cookies ? { Cookie: solved.cookies } : {}),
     });
-    return typeof retryRes.data === "string" ? retryRes.data : String(retryRes.data);
+    if (isCfChallenge(retryHtml)) {
+      throw new Error(
+        `Cloudflare challenge is still active for AllPornComic page ${fullUrl}`,
+      );
+    }
+    return retryHtml;
   };
 
+  let html: string | undefined;
   try {
-    const res = await providerContext.axios.get(fullUrl, {
-      headers: {
-        ...BROWSER_HEADERS,
-        ...providerContext.commonHeaders,
-      },
-      signal,
-      timeout: 9000,
-    });
-
-    const html = typeof res.data === "string" ? res.data : String(res.data);
-    if (isCfChallenge(html) && allowWafDialog && providerContext.openWebView) {
-      return await solveAndRetry();
+    html = await request();
+  } catch (error: any) {
+    if (signal?.aborted || isAbortError(error, signal)) throw error;
+    const status = error?.response?.status;
+    // Only an explicit Cloudflare/edge block may open the WebView. A missing
+    // response (timeout, DNS, socket, abort) is a normal request failure.
+    if ((status === 403 || status === 503) && allowWafDialog) {
+      return solveAndRetry();
     }
-
-    return html;
-  } catch (err: any) {
-    const status = err?.response?.status;
-    const noResponse = !err?.response;
-    if ((status === 403 || status === 503 || noResponse) && allowWafDialog && providerContext.openWebView) {
-      return await solveAndRetry();
-    }
-    throw err;
+    throw error;
   }
+
+  if (isCfChallenge(html)) {
+    if (allowWafDialog) {
+      return solveAndRetry();
+    }
+    throw new Error(
+      `Cloudflare challenge blocked AllPornComic page ${fullUrl}`,
+    );
+  }
+  return html;
 }
 
 import { cleanHighResImageUrl, cleanThumbnailUrl } from "../cleanImage";
 export { cleanHighResImageUrl, cleanThumbnailUrl };
+
+function extractCover(imgEl: any): string {
+  const picked = pickImageSource(imgEl);
+  if (picked && !picked.includes("dflazy")) return picked;
+  const srcset = (
+    imgEl.attr("data-srcset") ||
+    imgEl.attr("srcset") ||
+    ""
+  ).trim();
+  if (srcset) {
+    const first = srcset.split(",")[0]?.trim()?.split(/\s+/)[0]?.trim();
+    if (first && !first.includes("dflazy")) return first;
+  }
+  const src = (imgEl.attr("src") || "").trim();
+  if (src && !src.includes("dflazy")) return src;
+  return "";
+}
 
 /**
  * Parse Madara WordPress comic cards
@@ -101,68 +150,75 @@ export function parseMadaraPosts(
   const seenLinks = new Set<string>();
 
   $(".page-item-detail, .c-tabs-item__content, .badge-pos-1").each((_, el) => {
-    const titleEl = $(el).find(".post-title a, .item-thumb a").first();
-    const href = titleEl.attr("href")?.trim();
+    const $el = $(el);
+    const titleLink = $el.find(".post-title a, .item-thumb a").first();
+    const href = titleLink.attr("href")?.trim();
     const title =
-      titleEl.text().trim() ||
-      titleEl.attr("title")?.trim() ||
-      $(el).find(".item-thumb a").attr("title")?.trim() ||
+      titleLink.text().trim() ||
+      titleLink.attr("title")?.trim() ||
+      $el.find(".item-thumb a").attr("title")?.trim() ||
+      $el.find("img").first().attr("alt")?.trim() ||
       "";
 
-    if (!href || !title || seenLinks.has(href)) return;
-    seenLinks.add(href);
+    if (!href || !title) return;
+    const fullLink = resolveUrl(href, BASE_URL);
+    if (!/^https?:\/\//i.test(fullLink) || seenLinks.has(fullLink)) return;
+    seenLinks.add(fullLink);
 
-    const imgEl = $(el).find(".item-thumb img, img").first();
-    let rawImg = (
-      imgEl.attr("data-src") ||
-      imgEl.attr("data-lazy-src") ||
-      imgEl.attr("data-original") ||
-      imgEl.attr("data-full-url") ||
-      ""
-    ).trim();
+    const imgEl = $el.find(".item-thumb img, img").first();
+    const rawImg = extractCover(imgEl);
+    const image = rawImg
+      ? cleanThumbnailUrl(resolveUrl(rawImg, BASE_URL))
+      : "";
 
-    // Check srcset or data-srcset fallback if data-src missing
-    if (!rawImg || rawImg.includes("dflazy")) {
-      const srcset = (imgEl.attr("data-srcset") || imgEl.attr("srcset") || "").trim();
-      if (srcset) {
-        const firstCandidate = srcset.split(",")[0]?.trim()?.split(" ")[0]?.trim();
-        if (firstCandidate && !firstCandidate.includes("dflazy")) {
-          rawImg = firstCandidate;
-        }
-      }
-    }
-    if (!rawImg || rawImg.includes("dflazy")) {
-      const src = (imgEl.attr("src") || "").trim();
-      if (src && !src.includes("dflazy")) rawImg = src;
-    }
-
-    if (rawImg.startsWith("//")) rawImg = `https:${rawImg}`;
-    else if (rawImg.startsWith("/")) rawImg = `${BASE_URL}${rawImg}`;
-
-    const image = cleanThumbnailUrl(rawImg);
-    const latestChapter = $(el).find(".list-chapter .chapter-item a").first().text().trim();
-    const rating = $(el).find(".mdr-cg-rate, .score.total_votes, .score").first().text().trim();
+    const latestChapter = $el
+      .find(".list-chapter .chapter-item a")
+      .first()
+      .text()
+      .trim();
+    const rating = $el
+      .find(".mdr-cg-rate, .score.total_votes, .score")
+      .first()
+      .text()
+      .trim();
     const ratingNum = rating ? parseFloat(rating) : NaN;
-    const chapterMatch = latestChapter.match(/(\d+)/);
-    const chapterCount = chapterMatch
-      ? parseInt(chapterMatch[1], 10)
-      : undefined;
+    const chapterCount = extractChapterNumber(latestChapter);
 
     posts.push({
       title,
-      link: href.startsWith("http") ? href : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`,
+      link: fullLink,
       image,
       poster: image,
       cover: image,
       tag: latestChapter || undefined,
-      cornerTag: Number.isFinite(ratingNum) && ratingNum > 0 ? `${Math.round(ratingNum * 10) / 10}★` : undefined,
+      cornerTag:
+        Number.isFinite(ratingNum) && ratingNum > 0
+          ? `${Math.round(ratingNum * 10) / 10}★`
+          : undefined,
       provider: providerValue,
-      rating: Number.isFinite(ratingNum) && ratingNum > 0 ? ratingNum : undefined,
+      rating:
+        Number.isFinite(ratingNum) && ratingNum > 0 ? ratingNum : undefined,
       chapterCount,
     });
   });
 
   return posts;
+}
+
+function listTargetUrl(baseFilter: string, page: number): string {
+  if (page <= 1) {
+    return resolveUrl(baseFilter, BASE_URL);
+  }
+  if (baseFilter.includes("/porncomic/")) {
+    const queryPart = baseFilter.includes("?")
+      ? baseFilter.substring(baseFilter.indexOf("?"))
+      : "";
+    return `${BASE_URL}/porncomic/page/${page}/${queryPart}`;
+  }
+  if (baseFilter.includes("?")) {
+    return `${BASE_URL}${baseFilter}${baseFilter.endsWith("&") ? "" : "&"}page=${page}`;
+  }
+  return `${BASE_URL}${baseFilter.replace(/\/$/, "")}/page/${page}/`;
 }
 
 export async function getPosts({
@@ -176,54 +232,87 @@ export async function getPosts({
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Post[]> {
-  const baseFilter = filter || "/porncomic/?m_orderby=views";
-  let targetUrl: string;
+  try {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
+    const baseFilter = filter || "/porncomic/?m_orderby=views";
+    const targetUrl = listTargetUrl(
+      baseFilter.startsWith("/") ? baseFilter : `/${baseFilter}`,
+      safePage,
+    );
 
-  if (page > 1) {
-    if (baseFilter.includes("/porncomic/")) {
-      const queryPart = baseFilter.includes("?")
-        ? baseFilter.substring(baseFilter.indexOf("?"))
-        : "";
-      targetUrl = `${BASE_URL}/porncomic/page/${page}/${queryPart}`;
-    } else if (baseFilter.includes("?")) {
-      targetUrl = `${BASE_URL}${baseFilter}&page=${page}`;
-    } else {
-      targetUrl = `${BASE_URL}${baseFilter.replace(/\/$/, "")}/page/${page}/`;
-    }
-  } else {
-    targetUrl = `${BASE_URL}${baseFilter.startsWith("/") ? "" : "/"}${baseFilter}`;
-  }
+    const html = await fetchWithWafFallback(
+      targetUrl,
+      providerContext,
+      signal,
+      true,
+    );
+    const posts = parseMadaraPosts(
+      html,
+      providerContext.cheerio,
+      "allporncomic",
+    );
+    if (posts.length > 0) return posts;
 
-  const html = await fetchWithWafFallback(targetUrl, providerContext, signal, true);
-  const posts = parseMadaraPosts(html, providerContext.cheerio, "allporncomic");
-  if (posts.length > 0) return posts;
+    const taxonomyMatch = baseFilter.match(
+      /^\/porncomic-(?:genre|category|tag)\/([^/?]+)\/?$/,
+    );
+    if (!taxonomyMatch) return posts;
 
-  const taxonomyMatch = baseFilter.match(/^\/porncomic-(?:genre|category|tag)\/([^/]+)\/?$/);
-  if (taxonomyMatch) {
     const slug = taxonomyMatch[1];
+    let categoryError: unknown;
     if (!baseFilter.includes("/porncomic-category/")) {
       try {
         const catUrl =
-          page > 1
-            ? `${BASE_URL}/porncomic-category/${slug}/page/${page}/`
+          safePage > 1
+            ? `${BASE_URL}/porncomic-category/${slug}/page/${safePage}/`
             : `${BASE_URL}/porncomic-category/${slug}/`;
-        const catHtml = await fetchWithWafFallback(catUrl, providerContext, signal, true);
-        const catPosts = parseMadaraPosts(catHtml, providerContext.cheerio, "allporncomic");
+        // Do not chain a second WebView challenge dialog in one request cycle.
+        const catHtml = await fetchWithWafFallback(
+          catUrl,
+          providerContext,
+          signal,
+          false,
+        );
+        const catPosts = parseMadaraPosts(
+          catHtml,
+          providerContext.cheerio,
+          "allporncomic",
+        );
         if (catPosts.length > 0) return catPosts;
-      } catch {}
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error, signal)) throw error;
+        categoryError = error;
+      }
     }
+
     try {
+      const searchTerm = slug.replace(/-/g, " ");
       const searchFallbackUrl =
-        page > 1
-          ? `${BASE_URL}/page/${page}/?s=${encodeURIComponent(slug.replace(/-/g, " "))}&post_type=wp-manga`
-          : `${BASE_URL}/?s=${encodeURIComponent(slug.replace(/-/g, " "))}&post_type=wp-manga`;
-      const searchHtml = await fetchWithWafFallback(searchFallbackUrl, providerContext, signal, true);
-      return parseMadaraPosts(searchHtml, providerContext.cheerio, "allporncomic");
-    } catch {
-      return posts;
+        safePage > 1
+          ? `${BASE_URL}/page/${safePage}/?s=${encodeURIComponent(searchTerm)}&post_type=wp-manga`
+          : `${BASE_URL}/?s=${encodeURIComponent(searchTerm)}&post_type=wp-manga`;
+      const searchHtml = await fetchWithWafFallback(
+        searchFallbackUrl,
+        providerContext,
+        signal,
+        false,
+      );
+      const searchPosts = parseMadaraPosts(
+        searchHtml,
+        providerContext.cheerio,
+        "allporncomic",
+      );
+      if (searchPosts.length > 0) return searchPosts;
+      if (categoryError) throw categoryError;
+      return searchPosts;
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error, signal)) throw error;
+      throw categoryError || error;
     }
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error, signal)) throw error;
+    throwProviderError("AllPornComic", "getPosts", error);
   }
-  return posts;
 }
 
 export async function getSearchPosts({
@@ -238,10 +327,10 @@ export async function getSearchPosts({
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   if (!searchQuery || !searchQuery.trim()) return [];
-
+  const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
   const targetUrl =
-    page > 1
-      ? `${BASE_URL}/page/${page}/?s=${encodeURIComponent(
+    safePage > 1
+      ? `${BASE_URL}/page/${safePage}/?s=${encodeURIComponent(
           searchQuery.trim(),
         )}&post_type=wp-manga`
       : `${BASE_URL}/?s=${encodeURIComponent(
@@ -249,10 +338,19 @@ export async function getSearchPosts({
         )}&post_type=wp-manga`;
 
   try {
-    const html = await fetchWithWafFallback(targetUrl, providerContext, signal, true);
-    return parseMadaraPosts(html, providerContext.cheerio, "allporncomic");
-  } catch (err) {
-    console.warn("[AllPornComic] Non-fatal search error (silenced background popup):", err);
-    return [];
+    const html = await fetchWithWafFallback(
+      targetUrl,
+      providerContext,
+      signal,
+      true,
+    );
+    return parseMadaraPosts(
+      html,
+      providerContext.cheerio,
+      "allporncomic",
+    );
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error, signal)) throw error;
+    throwProviderError("AllPornComic", "getSearchPosts", error);
   }
 }

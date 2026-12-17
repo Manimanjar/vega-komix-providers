@@ -1,4 +1,6 @@
 import { Post, ProviderContext } from "../types";
+import { pickImageSource, resolveUrl, retryRequest } from "../http";
+import { throwProviderError } from "../providerErrors";
 
 export const BASE_URL = "https://hentaifox.com";
 const COMMON_HEADERS = {
@@ -13,24 +15,28 @@ const COMMON_HEADERS = {
 // whose href starts with /gallery/.
 function parseThumbs($: any): Post[] {
   const posts: Post[] = [];
-  $(".lc_galleries .thumb, .overview .thumb").each((_, el) => {
+  const seen = new Set<string>();
+  $(".lc_galleries .thumb, .overview .thumb").each((_: number, el: any) => {
     const $el = $(el);
     const a =
-      $el.find('a[href^="/gallery/"]').first().length > 0
-        ? $el.find('a[href^="/gallery/"]').first()
+      $el.find('a[href*="/gallery/"]').first().length > 0
+        ? $el.find('a[href*="/gallery/"]').first()
         : $el.find(".inner_thumb a").first();
-    const href = a.attr("href");
+    const href = a.attr("href")?.trim();
     if (!href) return;
+    const fullLink = resolveUrl(href, BASE_URL);
+    if (!/\/gallery\/\d+/i.test(fullLink) || seen.has(fullLink)) return;
+    seen.add(fullLink);
     const title =
       $el.find(".caption .g_title a").first().text().trim() ||
       $el.find("h2 a").first().text().trim() ||
-      "Untitled";
+      a.attr("title")?.trim() ||
+      $el.find("img").first().attr("alt")?.trim() ||
+      "";
+    if (!title) return;
     const img = $el.find("img").first();
-    let cover = img.attr("data-src") || img.attr("src") || "";
-    if (cover.startsWith("//")) cover = "https:" + cover;
-    else if (cover.startsWith("/")) cover = `${BASE_URL}${cover}`;
+    const cover = pickImageSource(img) ? resolveUrl(pickImageSource(img), BASE_URL) : "";
 
-    const fullLink = href.startsWith("http") ? href : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`;
     posts.push({
       title,
       link: fullLink,
@@ -51,12 +57,18 @@ async function fetchList(
   signal: AbortSignal | undefined,
   providerContext: ProviderContext,
 ): Promise<Post[]> {
-  const res = await providerContext.axios.get(url, {
-    headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
-    signal,
-    timeout: 15000,
-  });
-  const $ = providerContext.cheerio.load(res.data);
+  const res = await retryRequest(
+    () =>
+      providerContext.axios.get(url, {
+        headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
+        signal,
+        timeout: 15000,
+      }),
+    { signal, retries: 1 },
+  );
+  const html = typeof res.data === "string" ? res.data : String(res.data ?? "");
+  if (!html.trim()) throw new Error(`HentaiFox returned an empty page for ${url}`);
+  const $ = providerContext.cheerio.load(html);
   return parseThumbs($);
 }
 
@@ -81,26 +93,42 @@ export async function getPosts({
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   try {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
     // "multi:/tag/mother/|/tag/sister/" merges several tag pages (used for
     // Family: the site has no single "family" tag, only mother/sister/brother/father).
     if (filter.startsWith("multi:")) {
       const parts = filter.slice(6).split("|").map((s) => s.trim()).filter(Boolean);
       const seen = new Set<string>();
       const merged: Post[] = [];
-      for (const part of parts) {
-        const posts = await fetchList(listUrl(part, page), signal, providerContext);
-        for (const post of posts) {
+      const results = await Promise.allSettled(
+        parts.map((part) => fetchList(listUrl(part, safePage), signal, providerContext)),
+      );
+      let failures = 0;
+      let firstError: any;
+      for (const result of results) {
+        if (result.status === "rejected") {
+          failures++;
+          firstError = firstError ?? result.reason;
+          continue;
+        }
+        for (const post of result.value) {
           if (!seen.has(post.link)) {
             seen.add(post.link);
             merged.push(post);
           }
         }
       }
+      if (failures === results.length && failures > 0) throw firstError;
+      if (failures > 0 && merged.length === 0) throw firstError;
+      if (failures > 0) {
+        console.warn(`[HentaiFox] ${failures} multi-tag request(s) failed on page ${safePage}`);
+      }
       return merged;
     }
-    return await fetchList(listUrl(filter, page), signal, providerContext);
-  } catch {
-    return [];
+    return await fetchList(listUrl(filter, safePage), signal, providerContext);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("HentaiFox", "getPosts", error);
   }
 }
 
@@ -116,15 +144,17 @@ export async function getSearchPosts({
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   if (!searchQuery?.trim()) return [];
-  // Search pagination is `?page=N` on the search URL — the old
-  // /search/pag/N/?q=... format 404s on page 2+ (proved live 2026-11-18),
-  // which is why search only ever returned page 1.
-  const url = page > 1
-    ? `${BASE_URL}/search/?q=${encodeURIComponent(searchQuery.trim())}&page=${page}`
-    : `${BASE_URL}/search/?q=${encodeURIComponent(searchQuery.trim())}`;
   try {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
+    // Search pagination is `?page=N` on the search URL — the old
+    // /search/pag/N/?q=... format 404s on page 2+ (proved live 2026-11-18),
+    // which is why search only ever returned page 1.
+    const url = safePage > 1
+      ? `${BASE_URL}/search/?q=${encodeURIComponent(searchQuery.trim())}&page=${safePage}`
+      : `${BASE_URL}/search/?q=${encodeURIComponent(searchQuery.trim())}`;
     return await fetchList(url, signal, providerContext);
-  } catch {
-    return [];
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("HentaiFox", "getSearchPosts", error);
   }
 }

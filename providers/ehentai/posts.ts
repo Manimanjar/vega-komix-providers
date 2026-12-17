@@ -1,4 +1,11 @@
 import { Post, ProviderContext } from "../types";
+import {
+  isAbortError,
+  pickImageSource,
+  resolveUrl,
+  retryRequest,
+} from "../http";
+import { throwProviderError } from "../providerErrors";
 
 export const BASE_URL = "https://e-hentai.org";
 export const API_URL = "https://api.e-hentai.org/api.php";
@@ -32,7 +39,8 @@ export function decodeEntities(s: string): string {
 }
 
 const COMMON_HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+  "User-Agent":
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
   Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
   Referer: "https://e-hentai.org/",
 };
@@ -43,24 +51,25 @@ const COMMON_HEADERS = {
 // that contain a .glink title div. The title must come from .glink itself:
 // the row's first <a> is the thumbnail anchor (empty text), which is why
 // titles used to come out as "Gallery".
-function parseRows($: any): Post[] {
+export function parseRows($: any): Post[] {
   const posts: Post[] = [];
   const seen = new Set<string>();
-  $(".itg tr").each((_, el) => {
+  $(".itg tr").each((_: number, el: any) => {
     const $row = $(el);
     const glink = $row.find(".glink").first();
     if (glink.length === 0) return; // header/footer rows
     const title = decodeEntities(glink.text().trim());
     if (!title) return;
-    const href = $row.find("a[href*='/g/']").first().attr("href");
-    if (!href || seen.has(href)) return;
+    const rawHref = $row.find("a[href*='/g/']").first().attr("href");
+    if (!rawHref) return;
+    const href = resolveUrl(rawHref, BASE_URL);
+    if (!/\/g\/\d+\/[a-f0-9]+/i.test(href) || seen.has(href)) return;
     seen.add(href);
     const img = $row.find("img").first();
     // Thumbnails are lazy-loaded: src is a 1px transparent placeholder gif and
-    // the real address is in data-src. Prefer data-src and drop data: URIs,
-    // otherwise the app shows an invisible thumbnail that never errors.
-    const rawCover = img.attr("data-src") || img.attr("src") || "";
-    const cover = rawCover.startsWith("data:") ? "" : rawCover;
+    // the real address is in data-src. Prefer data-src and drop data: URIs.
+    const rawCover = pickImageSource(img);
+    const cover = rawCover ? resolveUrl(rawCover, BASE_URL) : "";
     posts.push({
       title,
       link: href,
@@ -81,6 +90,7 @@ function parseRows($: any): Post[] {
 // is a single gallery = 1 chapter.
 async function attachRatings(
   posts: Post[],
+  signal: AbortSignal | undefined,
   providerContext: ProviderContext,
 ): Promise<void> {
   if (posts.length === 0) return;
@@ -93,41 +103,56 @@ async function attachRatings(
     if (byGid.has(gid)) continue;
     gidlist.push([gid, m[2]]);
     byGid.set(gid, post);
-    // Single gallery = 1 chapter (set here so it applies to every post
-    // that has a parseable gallery link).
     post.chapterCount = 1;
   }
-  // Any post without a parseable gallery link is still a single gallery.
   for (const post of posts) {
     if (post.chapterCount == null) post.chapterCount = 1;
   }
   if (gidlist.length === 0) return;
-  try {
-    const apiRes = await providerContext.axios.post(
-      API_URL,
-      { method: "gdata", gidlist, namespace: 1 },
-      {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
-          Accept: "application/json, */*",
-        },
-        timeout: 15000,
-      },
-    );
-    const gmetadata = apiRes.data?.gmetadata;
-    if (!Array.isArray(gmetadata)) return;
-    for (const g of gmetadata) {
-      const post = byGid.get(g.gid);
-      if (!post) continue;
-      const rating = typeof g.rating === "number" ? g.rating : parseFloat(g.rating);
-      if (Number.isFinite(rating) && rating > 0) {
-        post.rating = Math.round(rating * 10) / 10;
+
+  // The gdata API accepts at most 25 gids per request.
+  for (let i = 0; i < gidlist.length; i += 25) {
+    const chunk = gidlist.slice(i, i + 25);
+    try {
+      const apiRes = await retryRequest(
+        () =>
+          providerContext.axios.post(
+            API_URL,
+            { method: "gdata", gidlist: chunk, namespace: 1 },
+            {
+              headers: {
+                "User-Agent":
+                  "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+                Accept: "application/json, */*",
+              },
+              signal,
+              timeout: 15000,
+            },
+          ),
+        { signal, retries: 1, delayMs: 250 },
+      );
+      const gmetadata = apiRes.data?.gmetadata;
+      if (!Array.isArray(gmetadata)) {
+        console.warn("[E-Hentai] gdata response did not include gmetadata");
+        continue;
       }
+      for (const g of gmetadata) {
+        const post = byGid.get(Number(g?.gid));
+        if (!post) continue;
+        const rating =
+          typeof g.rating === "number" ? g.rating : parseFloat(g.rating);
+        if (Number.isFinite(rating) && rating > 0) {
+          post.rating = Math.round(rating * 10) / 10;
+        }
+      }
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error, signal)) throw error;
+      // Rating is enrichment only; a failed gdata call must not break the list.
+      console.warn(
+        "[E-Hentai] Failed to load ratings for gallery batch:",
+        (error as any)?.message || error,
+      );
     }
-  } catch {
-    // Rating is enrichment only; a failed gdata call must not break
-    // the list.
   }
 }
 
@@ -146,9 +171,9 @@ function withCursor(baseUrl: string, cursor: string): string {
 
 function extractNextCursor($: any): string | null {
   let next: string | null = null;
-  $("a").each((_, el) => {
+  $("a").each((_: number, el: any) => {
     if (next) return;
-    const href = $(el).attr("href") || "";
+    const href = ($(el).attr("href") || "").replace(/&amp;/g, "&");
     const m = href.match(/[?&]next=(\d+)/);
     if (m) next = m[1];
   });
@@ -159,16 +184,25 @@ function cursorKey(listKey: string, page: number): string {
   return `ehCursor:${listKey}:${page}`;
 }
 
-async function getCursor(kvStore: any, listKey: string, page: number): Promise<string | null> {
+async function getCursor(
+  kvStore: any,
+  listKey: string,
+  page: number,
+): Promise<string | null> {
   try {
     const v = await kvStore.get(cursorKey(listKey, page));
-    return typeof v === "string" && v ? v : null;
+    return typeof v === "string" && /^\d+$/.test(v) ? v : null;
   } catch {
     return null;
   }
 }
 
-async function setCursor(kvStore: any, listKey: string, page: number, cursor: string): Promise<void> {
+async function setCursor(
+  kvStore: any,
+  listKey: string,
+  page: number,
+  cursor: string,
+): Promise<void> {
   try {
     await kvStore.set(cursorKey(listKey, page), cursor);
   } catch {
@@ -181,15 +215,26 @@ async function fetchListPage(
   url: string,
   signal: AbortSignal | undefined,
   providerContext: ProviderContext,
+  includeRatings = true,
 ): Promise<{ posts: Post[]; nextCursor: string | null }> {
-  const res = await providerContext.axios.get(url, {
-    headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
-    signal,
-    timeout: 15000,
-  });
-  const $ = providerContext.cheerio.load(res.data);
+  const res = await retryRequest(
+    () =>
+      providerContext.axios.get(url, {
+        headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
+        signal,
+        timeout: 15000,
+      }),
+    { signal, retries: 1, delayMs: 300 },
+  );
+  const html = typeof res.data === "string" ? res.data : String(res.data ?? "");
+  if (!html.trim()) {
+    throw new Error(`E-Hentai returned an empty page for ${url}`);
+  }
+  const $ = providerContext.cheerio.load(html);
   const posts = parseRows($);
-  await attachRatings(posts, providerContext);
+  if (includeRatings) {
+    await attachRatings(posts, signal, providerContext);
+  }
   return { posts, nextCursor: extractNextCursor($) };
 }
 
@@ -197,9 +242,9 @@ async function fetchListPage(
 // from `baseUrl`). Page 1 needs no cursor; later pages use the cached cursor
 // for that page. On a cache miss (fresh install, cleared storage, or a jump
 // to a page never visited) walk forward from page 1 following "Next" links
-// and caching each cursor, until the requested page — or return [] if the
-// list runs out first, so the app stops scrolling instead of repeating
-// page 1 forever.
+// and caching each cursor, skipping pages whose next cursor is already cached,
+// until the requested page — or return [] if the list genuinely runs out
+// first, so the app stops scrolling instead of repeating page 1 forever.
 async function fetchCursorPage(
   listKey: string,
   baseUrl: string,
@@ -209,29 +254,82 @@ async function fetchCursorPage(
 ): Promise<Post[]> {
   const kvStore = providerContext.kvStore;
   if (page <= 1) {
-    const { posts, nextCursor } = await fetchListPage(baseUrl, signal, providerContext);
+    const { posts, nextCursor } = await fetchListPage(
+      baseUrl,
+      signal,
+      providerContext,
+    );
     if (nextCursor) await setCursor(kvStore, listKey, 2, nextCursor);
     return posts;
   }
+
   const cached = await getCursor(kvStore, listKey, page);
   if (cached) {
-    const { posts, nextCursor } = await fetchListPage(withCursor(baseUrl, cached), signal, providerContext);
+    const { posts, nextCursor } = await fetchListPage(
+      withCursor(baseUrl, cached),
+      signal,
+      providerContext,
+    );
     if (nextCursor) await setCursor(kvStore, listKey, page + 1, nextCursor);
     return posts;
   }
+
   let currentPage = 1;
-  let currentUrl = baseUrl;
-  let guard = 0;
-  while (currentPage <= page && guard < 50) {
-    guard++;
-    const { posts, nextCursor } = await fetchListPage(currentUrl, signal, providerContext);
-    if (currentPage === page) return posts;
-    if (!nextCursor) return []; // list ended before the requested page
+  let currentCursor: string | null = null;
+  const seenCursors = new Set<string>();
+
+  while (true) {
+    if (currentPage === page && currentCursor) {
+      const { posts, nextCursor } = await fetchListPage(
+        withCursor(baseUrl, currentCursor),
+        signal,
+        providerContext,
+      );
+      if (nextCursor) {
+        await setCursor(kvStore, listKey, page + 1, nextCursor);
+      }
+      return posts;
+    }
+
+    // If we already cached the cursor for the next page, skip fetching the
+    // current page: its only purpose would be discovering that cursor.
+    const nextCached = await getCursor(kvStore, listKey, currentPage + 1);
+    if (nextCached && currentPage < page) {
+      currentPage++;
+      currentCursor = nextCached;
+      continue;
+    }
+
+    if (currentCursor) {
+      if (seenCursors.has(currentCursor)) {
+        throw new Error("E-Hentai pagination cursor loop detected");
+      }
+      seenCursors.add(currentCursor);
+    }
+
+    const url = currentCursor ? withCursor(baseUrl, currentCursor) : baseUrl;
+    const isRequestedPage = currentPage === page;
+    const { posts, nextCursor } = await fetchListPage(
+      url,
+      signal,
+      providerContext,
+      isRequestedPage,
+    );
+    if (isRequestedPage) {
+      if (nextCursor) await setCursor(kvStore, listKey, page + 1, nextCursor);
+      return posts;
+    }
+    if (!nextCursor) {
+      // Genuine end of the list before the requested page.
+      return [];
+    }
     await setCursor(kvStore, listKey, currentPage + 1, nextCursor);
-    currentUrl = withCursor(baseUrl, nextCursor);
+    if (nextCursor === currentCursor || seenCursors.has(nextCursor)) {
+      throw new Error("E-Hentai pagination cursor loop detected");
+    }
+    currentCursor = nextCursor;
     currentPage++;
   }
-  return [];
 }
 
 function listBaseUrl(filter: string): string {
@@ -252,39 +350,64 @@ export async function getPosts({
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   try {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
     // "fsearch:mother|sister|brother" merges several f_search queries (used
     // for Incest: the site's search returns "No hits" for the word incest
     // itself, while mother/sister/brother searches return real results).
     if (filter.startsWith("fsearch:")) {
-      const terms = filter.slice(8).split("|").map((s) => s.trim()).filter(Boolean);
+      const terms = filter
+        .slice(8)
+        .split("|")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (terms.length === 0) return [];
+      const results = await Promise.allSettled(
+        terms.map((term) =>
+          fetchCursorPage(
+            `s:${encodeURIComponent(term)}`,
+            `${BASE_URL}/?f_search=${encodeURIComponent(term)}`,
+            safePage,
+            signal,
+            providerContext,
+          ),
+        ),
+      );
       const seen = new Set<string>();
       const merged: Post[] = [];
-      for (const term of terms) {
-        const posts = await fetchCursorPage(
-          `s:${encodeURIComponent(term)}`,
-          `${BASE_URL}/?f_search=${encodeURIComponent(term)}`,
-          page,
-          signal,
-          providerContext,
-        );
-        for (const post of posts) {
+      let failures = 0;
+      let firstError: unknown;
+      for (const result of results) {
+        if (result.status === "rejected") {
+          failures++;
+          firstError = firstError ?? result.reason;
+          continue;
+        }
+        for (const post of result.value) {
           if (!seen.has(post.link)) {
             seen.add(post.link);
             merged.push(post);
           }
         }
       }
+      if (failures === results.length && failures > 0) throw firstError;
+      if (failures > 0 && merged.length === 0) throw firstError;
+      if (failures > 0) {
+        console.warn(
+          `[E-Hentai] ${failures} fsearch term request(s) failed on page ${safePage}`,
+        );
+      }
       return merged;
     }
     return await fetchCursorPage(
       `f:${encodeURIComponent(filter)}`,
       listBaseUrl(filter),
-      page,
+      safePage,
       signal,
       providerContext,
     );
-  } catch {
-    return [];
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error, signal)) throw error;
+    throwProviderError("E-Hentai", "getPosts", error);
   }
 }
 
@@ -301,14 +424,16 @@ export async function getSearchPosts({
 }): Promise<Post[]> {
   if (!searchQuery?.trim()) return [];
   try {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
     return await fetchCursorPage(
       `s:${encodeURIComponent(searchQuery.trim())}`,
       `${BASE_URL}/?f_search=${encodeURIComponent(searchQuery.trim())}`,
-      page,
+      safePage,
       signal,
       providerContext,
     );
-  } catch {
-    return [];
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error, signal)) throw error;
+    throwProviderError("E-Hentai", "getSearchPosts", error);
   }
 }

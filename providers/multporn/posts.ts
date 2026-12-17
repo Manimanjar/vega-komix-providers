@@ -1,4 +1,6 @@
 import { Post, ProviderContext } from "../types";
+import { pickImageSource, resolveUrl, retryRequest } from "../http";
+import { throwProviderError } from "../providerErrors";
 
 export const BASE_URL = "https://multporn.net";
 const COMMON_HEADERS = {
@@ -6,6 +8,28 @@ const COMMON_HEADERS = {
   Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
   Referer: "https://multporn.net/",
 };
+
+const ALLOWED_PATH = /^\/(?:(?:comics|hentai_manga|manga|hentai|pictures)\/|mp\d+)/i;
+
+/**
+ * Normalize and validate a MultPorn comic/series link. Absolute links on the
+ * same site are accepted; artist/category/tag/game pages are rejected.
+ */
+export function normalizeMultpornLink(href: string): string | null {
+  const raw = (href || "").trim();
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw, `${BASE_URL}/`);
+  } catch {
+    return null;
+  }
+  if (!/(^|\.)multporn\.net$/i.test(url.hostname)) return null;
+  if (!ALLOWED_PATH.test(url.pathname)) return null;
+  url.protocol = "https:";
+  url.hash = "";
+  return url.toString();
+}
 
 // Listings come in two layouts: /new and search use masonry .views-row cards,
 // while /comics, /games and /hentai_manga use a <table class="views-view-grid">
@@ -24,20 +48,12 @@ function parseCards($: any): Post[] {
   const posts: Post[] = [];
   const seen = new Set<string>();
   const push = (title: string, href: string, cover: string) => {
-    if (!href) return;
-    // Real comics and series live under /comics/, /hentai_manga/, /manga/, /hentai/, /pictures/, or /mp<id>.
-    // Skip artist, category, tag, and game pages.
-    if (!/^\/(?:(?:comics|hentai_manga|manga|hentai|pictures)\/|mp\d+)/.test(href)) return;
-    const fullLink = href.startsWith("http")
-      ? href
-      : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`;
-    if (seen.has(fullLink)) return;
+    const fullLink = normalizeMultpornLink(href);
+    if (!title || !fullLink || seen.has(fullLink)) return;
     seen.add(fullLink);
-    let img = cover;
-    if (img.startsWith("//")) img = "https:" + img;
-    else if (img.startsWith("/")) img = `${BASE_URL}${img}`;
+    const img = cover ? resolveUrl(cover, BASE_URL) : "";
     posts.push({
-      title: title || "Untitled",
+      title,
       link: fullLink,
       image: img,
       poster: img,
@@ -47,28 +63,34 @@ function parseCards($: any): Post[] {
     });
   };
 
-  $(".view-content .views-row, .masonry-item").each((_, el) => {
+  $(".view-content .views-row, .masonry-item").each((_: number, el: any) => {
     const $el = $(el);
     const a =
       $el.find(".views-field-title a").first().length > 0
         ? $el.find(".views-field-title a").first()
         : $el.find("a").first();
     const href = a.attr("href") || "";
-    const title = $el.find(".views-field-title a").first().text().trim() || a.text().trim();
+    const title =
+      $el.find(".views-field-title a").first().text().trim() ||
+      a.attr("title")?.trim() ||
+      a.text().trim();
     const img = $el.find("img").first();
-    push(title, href, img.attr("src") || img.attr("data-src") || "");
+    push(title, href, pickImageSource(img));
   });
 
-  $("table.views-view-grid td").each((_, el) => {
+  $("table.views-view-grid td").each((_: number, el: any) => {
     const $el = $(el);
     const a =
       $el.find("strong a").first().length > 0
         ? $el.find("strong a").first()
         : $el.find("a").first();
     const href = a.attr("href") || "";
-    const title = $el.find("strong a").first().text().trim() || a.text().trim();
+    const title =
+      $el.find("strong a").first().text().trim() ||
+      a.attr("title")?.trim() ||
+      a.text().trim();
     const img = $el.find("img").first();
-    push(title, href, img.attr("src") || img.attr("data-src") || "");
+    push(title, href, pickImageSource(img));
   });
 
   return posts;
@@ -78,14 +100,20 @@ async function fetchList(
   url: string,
   signal: AbortSignal | undefined,
   providerContext: ProviderContext,
-  timeout = 10000,
+  timeout = 12000,
 ): Promise<Post[]> {
-  const res = await providerContext.axios.get(url, {
-    headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
-    signal,
-    timeout,
-  });
-  const $ = providerContext.cheerio.load(res.data);
+  const res = await retryRequest(
+    () =>
+      providerContext.axios.get(url, {
+        headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
+        signal,
+        timeout,
+      }),
+    { signal, retries: 1 },
+  );
+  const html = typeof res.data === "string" ? res.data : String(res.data ?? "");
+  if (!html.trim()) throw new Error(`MultPorn returned an empty page for ${url}`);
+  const $ = providerContext.cheerio.load(html);
   return parseCards($);
 }
 
@@ -107,17 +135,20 @@ export async function getPosts({
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   try {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
     if (filter.startsWith("search:")) {
-      return await fetchList(searchUrl(filter.slice(7).trim(), page), signal, providerContext, 12000);
+      return await fetchList(searchUrl(filter.slice(7).trim(), safePage), signal, providerContext, 12000);
     }
-    const separator = filter.includes("?") ? "&" : "?";
+    const safeFilter = filter.startsWith("/") ? filter : `/${filter}`;
+    const separator = safeFilter.includes("?") ? "&" : "?";
     const url =
-      page > 1
-        ? `${BASE_URL}${filter}${separator}page=${page - 1}`
-        : `${BASE_URL}${filter}`;
+      safePage > 1
+        ? `${BASE_URL}${safeFilter}${separator}page=${safePage - 1}`
+        : `${BASE_URL}${safeFilter}`;
     return await fetchList(url, signal, providerContext, 10000);
-  } catch {
-    return [];
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("MultPorn", "getPosts", error);
   }
 }
 
@@ -134,8 +165,10 @@ export async function getSearchPosts({
 }): Promise<Post[]> {
   if (!searchQuery?.trim()) return [];
   try {
-    return await fetchList(searchUrl(searchQuery.trim(), page), signal, providerContext, 25000);
-  } catch {
-    return [];
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
+    return await fetchList(searchUrl(searchQuery.trim(), safePage), signal, providerContext, 15000);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("MultPorn", "getSearchPosts", error);
   }
 }

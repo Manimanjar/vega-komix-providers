@@ -1,4 +1,6 @@
 import { Post, ProviderContext } from "../types";
+import { parseJsonResponse, retryRequest } from "../http";
+import { throwProviderError } from "../providerErrors";
 
 export const BASE_URL = "https://nhentai.net";
 export const API_V2 = "https://nhentai.net/api/v2";
@@ -13,17 +15,22 @@ const COMMON_HEADERS = {
 
 export const THUMB_HOST = "https://t3.nhentai.net";
 
-function formatGallery(g: any): Post {
+function formatGallery(g: any): Post | null {
+  const rawId = g?.id;
+  if (rawId == null || !/^\d+$/.test(String(rawId))) return null;
+  const id = String(rawId);
   const thumbPath =
     typeof g.thumbnail === "string" ? g.thumbnail : g.thumbnail?.path || "";
   const cover = thumbPath
     ? `${THUMB_HOST}/${thumbPath.replace(/^\/+/, "")}`
     : "";
-  const title =
-    g.title?.english || g.english_title || g.title?.pretty || g.title?.japanese || `Gallery #${g.id}`;
+  const title = String(
+    g.title?.english || g.english_title || g.title?.pretty || g.title?.japanese || "",
+  ).trim();
+  if (!title) return null;
   return {
     title,
-    link: `${BASE_URL}/g/${g.id}/`,
+    link: `${BASE_URL}/g/${id}/`,
     image: cover,
     poster: cover,
     cover,
@@ -35,26 +42,66 @@ function formatGallery(g: any): Post {
   };
 }
 
+function formatGalleries(data: any): Post[] {
+  const list = resultList(data);
+  if (list === null) {
+    throw new Error("nHentai API response is missing a gallery list");
+  }
+  const posts: Post[] = [];
+  for (const gallery of list) {
+    const post = formatGallery(gallery);
+    if (post) posts.push(post);
+  }
+  return posts;
+}
+
 async function fetchV2(
   path: string,
   providerContext: ProviderContext,
   signal?: AbortSignal,
 ): Promise<any> {
-  const res = await providerContext.axios.get(`${API_V2}${path}`, {
-    headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
-    signal,
-    timeout: 20000,
-  });
-  const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+  const res = await retryRequest(
+    () =>
+      providerContext.axios.get(`${API_V2}${path}`, {
+        headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
+        signal,
+        timeout: 15000,
+      }),
+    { signal, retries: 1 },
+  );
+  const data = parseJsonResponse(res.data, "nHentai API");
   if (data?.error) throw new Error(`nhentai v2: ${data.error}`);
   return data;
 }
 
-function resultList(data: any): any[] {
+function resultList(data: any): any[] | null {
   if (Array.isArray(data?.result)) return data.result;
   if (Array.isArray(data?.galleries)) return data.galleries;
+  if (Array.isArray(data?.data)) return data.data;
   if (Array.isArray(data)) return data;
-  return [];
+  return null;
+}
+
+function buildListPath(filter: string, page: number): string {
+  const f = (filter || "recent").trim();
+  if (f === "popular" || f === "sort=popular") {
+    // /galleries/popular returns only the top 5; the search endpoint with
+    // sort=popular returns a full 25-row page of the most-favorited galleries.
+    return `/search?query=${encodeURIComponent("*")}&sort=popular&page=${page}`;
+  }
+  if (f.startsWith("tag:")) {
+    const tagId = f.slice(4).trim();
+    return `/galleries/tagged?tag_id=${encodeURIComponent(tagId)}&page=${page}&per_page=25`;
+  }
+  if (f.startsWith("search:")) {
+    const q = f.slice(7).trim();
+    return `/search?query=${encodeURIComponent(q)}&page=${page}`;
+  }
+  if (f === "recent" || f === "sort=recent" || f === "") {
+    return `/galleries?page=${page}&per_page=25`;
+  }
+  // Legacy filters such as "language:english" / "tag:doujinshi" become v2 searches.
+  return `/search?query=${encodeURIComponent(f)}&page=${page}`;
 }
 
 export async function getPosts({
@@ -68,28 +115,14 @@ export async function getPosts({
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Post[]> {
-  const f = (filter || "recent").trim();
-  let path: string;
-  if (f === "popular" || f === "sort=popular") {
-    // /galleries/popular returns only the top 5; the search endpoint with
-    // sort=popular returns a full 25-row page of the most-favorited galleries.
-    path = `/search?query=${encodeURIComponent("*")}&sort=popular&page=${page}`;
-  } else if (f.startsWith("tag:")) {
-    const tagId = f.slice(4).trim();
-    path = `/galleries/tagged?tag_id=${encodeURIComponent(tagId)}&page=${page}&per_page=25`;
-  } else if (f.startsWith("search:")) {
-    const q = f.slice(7).trim();
-    path = `/search?query=${encodeURIComponent(q)}&page=${page}`;
-  } else if (f === "recent" || f === "sort=recent" || f === "") {
-    path = `/galleries?page=${page}&per_page=25`;
-  } else if (f.includes(":")) {
-    // Legacy filters such as "language:english" / "tag:doujinshi" become v2 searches.
-    path = `/search?query=${encodeURIComponent(f)}&page=${page}`;
-  } else {
-    path = `/search?query=${encodeURIComponent(f)}&page=${page}`;
+  try {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
+    const data = await fetchV2(buildListPath(filter, safePage), providerContext, signal);
+    return formatGalleries(data);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("nHentai", "getPosts", error);
   }
-  const data = await fetchV2(path, providerContext, signal);
-  return resultList(data).map(formatGallery);
 }
 
 export async function getSearchPosts({
@@ -104,10 +137,16 @@ export async function getSearchPosts({
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   if (!searchQuery?.trim()) return [];
-  const data = await fetchV2(
-    `/search?query=${encodeURIComponent(searchQuery.trim())}&page=${page}`,
-    providerContext,
-    signal,
-  );
-  return resultList(data).map(formatGallery);
+  try {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
+    const data = await fetchV2(
+      `/search?query=${encodeURIComponent(searchQuery.trim())}&page=${safePage}`,
+      providerContext,
+      signal,
+    );
+    return formatGalleries(data);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("nHentai", "getSearchPosts", error);
+  }
 }

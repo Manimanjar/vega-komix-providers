@@ -2,7 +2,6 @@ const express = require("express");
 const cors = require("cors");
 const path = require("path");
 const fs = require("fs");
-const { execSync } = require("child_process");
 const os = require("os");
 
 /**
@@ -70,13 +69,24 @@ class DevServer {
       }
     });
 
-    // Build endpoint - trigger rebuild
-    this.app.post("/build", (req, res) => {
+    // Build endpoint - trigger rebuild asynchronously so requests are not blocked
+    this.app.post("/build", async (req, res) => {
       try {
         console.log("🔨 Triggering rebuild...");
-        execSync("npm run build:dev", {
-          cwd: this.currentDir,
-          stdio: "inherit",
+        await new Promise((resolve, reject) => {
+          const child = require("child_process").spawn(
+            process.platform === "win32" ? "npm.cmd" : "npm",
+            ["run", "build:dev"],
+            {
+              cwd: this.currentDir,
+              stdio: "inherit",
+            },
+          );
+          child.on("error", reject);
+          child.on("close", (code) => {
+            if (code === 0) resolve();
+            else reject(new Error(`Build process exited with code ${code}`));
+          });
         });
         res.json({ success: true, message: "Build completed" });
       } catch (error) {
@@ -139,7 +149,7 @@ class DevServer {
   }
 
   getBuildTime() {
-    const manifestPath = path.join(this.rootDir, "manifest.json");
+    const manifestPath = path.join(this.currentDir, "manifest.json");
     if (fs.existsSync(manifestPath)) {
       const stats = fs.statSync(manifestPath);
       return stats.mtime.toISOString();

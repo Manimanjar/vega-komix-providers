@@ -1,13 +1,7 @@
 import { ProviderContext } from "../types";
-import { BASE_API, APP_URL } from "./posts";
-
-function extractGid(link: string): string {
-  if (!link) return "";
-  const match = link.match(/([a-f0-9]{32})/i);
-  if (match) return match[1];
-  const parts = link.trim().replace(/\/pages$/, "").replace(/\/$/, "").split("/");
-  return parts[parts.length - 1];
-}
+import { BASE_API, APP_URL, extractGid } from "./posts";
+import { isWebRootUrl, parseJsonResponse, resolveUrl, retryRequest } from "../http";
+import { throwProviderError } from "../providerErrors";
 
 export async function getStream({
   link,
@@ -20,47 +14,67 @@ export async function getStream({
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<any[]> {
-  const gid = extractGid(link);
-  const url = `${BASE_API}/books/${gid}/pages`;
+  try {
+    const gid = extractGid(link);
+    if (!gid) throw new Error(`Invalid Hentaiser comic link: ${link}`);
+    const url = `${BASE_API}/books/${gid}/pages`;
 
-  const res = await providerContext.axios.get(url, {
-    headers: {
-      ...providerContext.commonHeaders,
-      Accept: "application/json, text/plain, */*",
-      Origin: APP_URL,
+    const res = await retryRequest(
+      () =>
+        providerContext.axios.get(url, {
+          headers: {
+            ...providerContext.commonHeaders,
+            Accept: "application/json, text/plain, */*",
+            Origin: APP_URL,
+            Referer: `${APP_URL}/`,
+            "User-Agent":
+              "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+          },
+          signal,
+          timeout: 15000,
+        }),
+      { signal, retries: 1 },
+    );
+
+    const data = parseJsonResponse(res.data, `Hentaiser pages ${gid}`);
+    const host = typeof data?.host === "string" ? data.host : "https://media.hentaiser.app";
+    const rawPages = Array.isArray(data?.pages) ? data.pages : [];
+
+    if (rawPages.length === 0) {
+      throw new Error(`No pages returned for Hentaiser comic ${gid}`);
+    }
+
+    const headers = {
       Referer: `${APP_URL}/`,
+      Origin: APP_URL,
       "User-Agent":
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
-    },
-    signal,
-  });
-
-  const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
-  const host = data?.host || "https://media.hentaiser.app";
-  const rawPages: string[] = Array.isArray(data?.pages) ? data.pages : [];
-
-  if (rawPages.length === 0) {
-    throw new Error(`No pages returned for Hentaiser comic ${gid}`);
-  }
-
-  const headers = {
-    Referer: `${APP_URL}/`,
-    Origin: APP_URL,
-    "User-Agent":
-      "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
-  };
-
-  return rawPages.map((pagePath: string, index: number) => {
-    const imageUrl = `${host}${pagePath}`;
-    return {
-      index,
-      server: `Hentaiser Page ${index + 1}`,
-      link: imageUrl,
-      imageUrl,
-      type: "image",
-      headers,
     };
-  });
+
+    return rawPages.map((pagePath: any, index: number) => {
+      const rawPath = typeof pagePath === "string" ? pagePath : pagePath?.path || "";
+      const imageUrl = resolveUrl(rawPath, host);
+      if (
+        !String(rawPath).trim() ||
+        /^\/+$/.test(String(rawPath).trim()) ||
+        !/^https?:\/\//i.test(imageUrl) ||
+        isWebRootUrl(imageUrl)
+      ) {
+        throw new Error(`Hentaiser comic ${gid} page ${index + 1} has an invalid image path`);
+      }
+      return {
+        index,
+        server: `Hentaiser Page ${index + 1}`,
+        link: imageUrl,
+        imageUrl,
+        type: "image",
+        headers,
+      };
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("Hentaiser", "getStream", error);
+  }
 }
 
 export const getPages = getStream;

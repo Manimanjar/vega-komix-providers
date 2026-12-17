@@ -1,4 +1,6 @@
 import { Post, ProviderContext } from "../types";
+import { pickImageSource, resolveUrl, retryRequest } from "../http";
+import { throwProviderError } from "../providerErrors";
 
 export const BASE_URL = "https://kingcomix.com";
 const COMMON_HEADERS = {
@@ -16,15 +18,14 @@ function parseCards($: any): Post[] {
   const posts: Post[] = [];
   const seen = new Set<string>();
   const push = (title: string, href: string, cover: string) => {
-    if (!href || seen.has(href)) return;
-    const fullLink = href.startsWith("http") ? href : `${BASE_URL}${href.startsWith("/") ? "" : "/"}${href}`;
+    if (!title || !href) return;
+    const fullLink = resolveUrl(href, BASE_URL);
+    if (seen.has(fullLink)) return;
     if (fullLink.includes("/category/") || fullLink.includes("/tag/")) return;
     seen.add(fullLink);
-    let img = cover;
-    if (img.startsWith("//")) img = "https:" + img;
-    else if (img.startsWith("/")) img = `${BASE_URL}${img}`;
+    const img = cover ? resolveUrl(cover, BASE_URL) : "";
     posts.push({
-      title: title || "Untitled Comic",
+      title,
       link: fullLink,
       image: img,
       poster: img,
@@ -37,27 +38,30 @@ function parseCards($: any): Post[] {
     });
   };
 
-  $(".entry").each((_, el) => {
+  $(".entry").each((_: number, el: any) => {
     const $el = $(el);
     const a = $el.find("h2.information a").first();
     const href = a.attr("href") || $el.find("a").first().attr("href") || "";
+    const img = $el.find("img").first();
     const title =
       a.text().trim() ||
-      $el.find("a").first().attr("title") ||
-      $el.find("img").first().attr("alt") ||
+      $el.find("a").first().attr("title")?.trim() ||
+      img.attr("alt")?.trim() ||
       "";
-    const cover = $el.find("img").first().attr("src") || $el.find("img").first().attr("data-src") || "";
-    push(title, href, cover);
+    push(title, href, pickImageSource(img));
   });
 
-  $("article.thumb-block").each((_, el) => {
+  $("article.thumb-block").each((_: number, el: any) => {
     const $el = $(el);
     const a = $el.find("a").first();
+    const img = $el.find("img").first();
     const href = a.attr("href") || "";
     const title =
-      a.attr("title") || $el.find("img").first().attr("alt") || a.text().trim() || "";
-    const cover = $el.find("img").first().attr("src") || $el.find("img").first().attr("data-src") || "";
-    push(title, href, cover);
+      a.attr("title")?.trim() ||
+      img.attr("alt")?.trim() ||
+      a.text().trim() ||
+      "";
+    push(title, href, pickImageSource(img));
   });
 
   return posts;
@@ -68,12 +72,18 @@ async function fetchList(
   signal: AbortSignal | undefined,
   providerContext: ProviderContext,
 ): Promise<Post[]> {
-  const res = await providerContext.axios.get(url, {
-    headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
-    signal,
-    timeout: 15000,
-  });
-  const $ = providerContext.cheerio.load(res.data);
+  const res = await retryRequest(
+    () =>
+      providerContext.axios.get(url, {
+        headers: { ...providerContext.commonHeaders, ...COMMON_HEADERS },
+        signal,
+        timeout: 15000,
+      }),
+    { signal, retries: 1 },
+  );
+  const html = typeof res.data === "string" ? res.data : String(res.data ?? "");
+  if (!html.trim()) throw new Error(`KingComix returned an empty page for ${url}`);
+  const $ = providerContext.cheerio.load(html);
   return parseCards($);
 }
 
@@ -98,6 +108,7 @@ export async function getPosts({
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   try {
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
     // "search:mother|sister" merges several site searches (used for Incest:
     // the site has no incest tag and /?s=incest returns nothing, while mother
     // and sister searches return real family-themed comics).
@@ -105,23 +116,38 @@ export async function getPosts({
       const terms = filter.slice(7).split("|").map((s) => s.trim()).filter(Boolean);
       const seen = new Set<string>();
       const merged: Post[] = [];
-      for (const term of terms) {
-        const posts = await fetchList(searchUrl(term, page), signal, providerContext);
-        for (const post of posts) {
+      const results = await Promise.allSettled(
+        terms.map((term) => fetchList(searchUrl(term, safePage), signal, providerContext)),
+      );
+      let failures = 0;
+      let firstError: any;
+      for (const result of results) {
+        if (result.status === "rejected") {
+          failures++;
+          firstError = firstError ?? result.reason;
+          continue;
+        }
+        for (const post of result.value) {
           if (!seen.has(post.link)) {
             seen.add(post.link);
             merged.push(post);
           }
         }
       }
+      if (failures === results.length && failures > 0) throw firstError;
+      if (failures > 0 && merged.length === 0) throw firstError;
+      if (failures > 0) {
+        console.warn(`[KingComix] ${failures} search request(s) failed on page ${safePage}`);
+      }
       return merged;
     }
-    const url = page > 1
-      ? (filter.includes("?") ? `${BASE_URL}${filter}&paged=${page}` : `${BASE_URL}${filter}page/${page}/`)
+    const url = safePage > 1
+      ? (filter.includes("?") ? `${BASE_URL}${filter}&paged=${safePage}` : `${BASE_URL}${filter}page/${safePage}/`)
       : `${BASE_URL}${filter}`;
     return await fetchList(url, signal, providerContext);
-  } catch {
-    return [];
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("KingComix", "getPosts", error);
   }
 }
 
@@ -138,8 +164,10 @@ export async function getSearchPosts({
 }): Promise<Post[]> {
   if (!searchQuery?.trim()) return [];
   try {
-    return await fetchList(searchUrl(searchQuery.trim(), page), signal, providerContext);
-  } catch {
-    return [];
+    const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
+    return await fetchList(searchUrl(searchQuery.trim(), safePage), signal, providerContext);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("KingComix", "getSearchPosts", error);
   }
 }

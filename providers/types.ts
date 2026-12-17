@@ -137,6 +137,7 @@ export interface Link {
   quality?: string;
   episodesLink?: string;
   directLinks?: Array<{
+    id?: string;
     title: string;
     link: string;
     type?: "movie" | "series" | "comic";
@@ -196,25 +197,31 @@ export interface ProviderType {
   }) => Promise<PageImage[]>;
   GetChapters?: ({
     url,
+    signal,
     providerContext,
   }: {
     url: string;
+    signal?: AbortSignal;
     providerContext: ProviderContext;
   }) => Promise<ChapterLink[]>;
   GetEpisodeLinks?: ({
     url,
+    signal,
     providerContext,
   }: {
     url: string;
+    signal?: AbortSignal;
     providerContext: ProviderContext;
   }) => Promise<(EpisodeLink | ChapterLink)[]>;
   GetMetaData: ({
     link,
     provider,
+    signal,
     providerContext,
   }: {
     link: string;
     provider: Content["provider"];
+    signal?: AbortSignal;
     providerContext: ProviderContext;
   }) => Promise<Info>;
   GetHomePosts: ({
@@ -260,6 +267,8 @@ export interface OpenWebViewOptions {
   force?: boolean;
   // If set, the dialog auto-cancels (rejects) after this many milliseconds.
   timeoutMs?: number;
+  // Optional caller cancellation signal for the WebView flow.
+  signal?: AbortSignal;
 
   // Custom JavaScript injected into the WebView. Can communicate back via:
   // window.ReactNativeWebView.postMessage(JSON.stringify({ __waf: true, data: ... }))

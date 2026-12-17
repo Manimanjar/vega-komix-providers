@@ -1,6 +1,8 @@
 import { ProviderContext } from "../types";
 import { cleanHighResImageUrl } from "../cleanImage";
 import { BASE_URL } from "./posts";
+import { isWebRootUrl, pickImageSource, resolveUrl, retryRequest } from "../http";
+import { throwProviderError } from "../providerErrors";
 
 export async function getStream({
   link,
@@ -12,28 +14,50 @@ export async function getStream({
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<any[]> {
-  const fullUrl = link.startsWith("http") ? link : `${BASE_URL}${link.startsWith("/") ? "" : "/"}${link}`;
-  const res = await providerContext.axios.get(fullUrl, {
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
-      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      Referer: `${BASE_URL}/`,
-    },
-    signal,
-    timeout: 15000,
-  });
+  try {
+    const fullUrl = resolveUrl(link, BASE_URL);
+    const res = await retryRequest(
+      () =>
+        providerContext.axios.get(fullUrl, {
+          headers: {
+            ...providerContext.commonHeaders,
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            Referer: `${BASE_URL}/`,
+          },
+          signal,
+          timeout: 15000,
+        }),
+      { signal, retries: 1 },
+    );
 
-  const $ = providerContext.cheerio.load(res.data);
-  const seen = new Set<string>();
-  const pages: any[] = [];
+    const html = typeof res.data === "string" ? res.data : String(res.data ?? "");
+    if (!html.trim()) throw new Error(`KingComix returned an empty comic page for ${fullUrl}`);
+    const $ = providerContext.cheerio.load(html);
+    const seen = new Set<string>();
+    const pages: any[] = [];
 
-  $(".entry-content img, .wp-block-image img, .single-content img, figure img").each((_, el) => {
-    let raw = $(el).attr("data-full-url") || $(el).attr("data-orig-file") || $(el).attr("data-src") || $(el).attr("data-lazy-src") || $(el).attr("src") || "";
-    if (raw.startsWith("//")) raw = "https:" + raw;
-    else if (raw.startsWith("/")) raw = `${BASE_URL}${raw}`;
+    $(".entry-content img, .wp-block-image img, .single-content img, figure img").each((_, el) => {
+      const $el = $(el);
+      const width = parseInt($el.attr("width") || "0", 10);
+      const height = parseInt($el.attr("height") || "0", 10);
+      if ((width > 0 && width < 120) || (height > 0 && height < 120)) return;
 
-    const cleaned = cleanHighResImageUrl(raw);
-    if (cleaned && !seen.has(cleaned)) {
+      const raw = pickImageSource($el);
+      if (!raw) return;
+      const lower = raw.toLowerCase();
+      if (
+        /(?:logo|avatar|favicon|sprite|banner|advert|spinner|placeholder|dflazy|loading\.(?:gif|png|svg))/.test(
+          lower,
+        ) ||
+        /\.svg(?:[?#]|$)/.test(lower)
+      ) {
+        return;
+      }
+
+      const resolved = resolveUrl(raw, BASE_URL);
+      const cleaned = cleanHighResImageUrl(resolved);
+      if (!cleaned || !/^https?:\/\//i.test(cleaned) || isWebRootUrl(cleaned) || seen.has(cleaned)) return;
       seen.add(cleaned);
       const idx = pages.length;
       pages.push({
@@ -47,10 +71,16 @@ export async function getStream({
           "User-Agent": "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
         },
       });
-    }
-  });
+    });
 
-  return pages;
+    if (pages.length === 0) {
+      throw new Error(`No reader pages found on KingComix page ${fullUrl}`);
+    }
+    return pages;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throwProviderError("KingComix", "getStream", error);
+  }
 }
 
 export const getPages = getStream;
