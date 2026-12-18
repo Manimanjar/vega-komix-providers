@@ -138,8 +138,22 @@ export function pickImageSource(el: any): string {
   }
   for (const attr of ["data-srcset", "srcset"]) {
     const srcset = (el.attr(attr) || "").trim();
-    const first = srcset.split(",")[0]?.trim()?.split(/\s+/)[0]?.trim() || "";
-    if (first && !/^data:/i.test(first)) return first;
+    if (!srcset) continue;
+    let bestUrl = "";
+    let bestScore = -1;
+    for (const part of srcset.split(",")) {
+      const tokens = part.trim().split(/\s+/);
+      const url = tokens[0]?.trim() || "";
+      if (!url || /^data:/i.test(url)) continue;
+      const descriptor = tokens[1] || "";
+      const numeric = parseFloat(descriptor);
+      const score = Number.isFinite(numeric) ? numeric : 0;
+      if (score >= bestScore) {
+        bestScore = score;
+        bestUrl = url;
+      }
+    }
+    if (bestUrl) return bestUrl;
   }
   return "";
 }

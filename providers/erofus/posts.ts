@@ -1,9 +1,15 @@
 import { Post, ProviderContext } from "../types";
-import { isAbortError } from "../http";
+import { isAbortError, resolveUrl } from "../http";
 import { throwProviderError } from "../providerErrors";
 import { cleanPostImage, cleanText, fetchHtml, pickImg } from "../comicUtils";
 
 export const BASE_URL = "https://www.erofus.com";
+
+export function toMediumUrl(raw: string, baseUrl = BASE_URL): string {
+  const resolved = resolveUrl(raw, baseUrl);
+  if (!/^https?:\/\//i.test(resolved)) return "";
+  return resolved.replace(/\/thumb\//i, "/medium/");
+}
 
 export function parseCards(
   html: string,
@@ -36,7 +42,10 @@ export function parseCards(
     if (!title) return;
     seen.add(link);
 
-    const image = cleanPostImage(pickImg(imgEl, cheerio), baseUrl);
+    const rawImage = pickImg(imgEl, cheerio);
+    const image = rawImage
+      ? cleanPostImage(toMediumUrl(rawImage, baseUrl), baseUrl)
+      : "";
 
     posts.push({
       title,

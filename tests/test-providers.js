@@ -167,6 +167,47 @@ test("all non-MangaDex provider dist modules load and export required API", () =
   }
 });
 
+test("all comic provider catalogs expose Incest and Family filters", () => {
+  for (const name of nonMangaProviders) {
+    const catalog = load(name, "catalog");
+    const titles = [...catalog.catalog, ...(catalog.genres || [])].map((item) =>
+      item.title.toLowerCase(),
+    );
+    assert.ok(
+      titles.some((title) => title.includes("incest")),
+      `${name}: missing Incest catalog entry`,
+    );
+    assert.ok(
+      titles.some((title) => title.includes("family")),
+      `${name}: missing Family catalog entry`,
+    );
+  }
+});
+
+test("new comic providers expose verified Family and Incest filters", () => {
+  const expected = {
+    novelcrow: { incest: "/comic-genre/incest/", family: "search:family" },
+    imhentai: {
+      incest: "/tag/incest/",
+      family: "multi:/tag/mother/|/tag/sister/|/tag/brother/|/tag/father/",
+    },
+    erofus: { incest: "search:incest", family: "search:family" },
+    svscomics: { incest: "/tags/incest/", family: "/tags/family/" },
+    myhentaicomics: { incest: "search:incest", family: "/gallery/category/2094" },
+    mycomicsxxx: { incest: "/tag/incest/", family: "/tag/family/" },
+    gedecomix: { incest: "/comics-tag/incest/", family: "/comics-tag/family/" },
+    ilikecomix: { incest: "/comics-tag/incest/", family: "/comics-tag/family/" },
+  };
+  for (const [name, filters] of Object.entries(expected)) {
+    const catalog = load(name, "catalog");
+    const entries = [...catalog.catalog, ...(catalog.genres || [])];
+    const incest = entries.find((item) => /incest/i.test(item.title));
+    const family = entries.find((item) => /family/i.test(item.title));
+    assert.equal(incest?.filter, filters.incest, `${name}: Incest filter`);
+    assert.equal(family?.filter, filters.family, `${name}: Family filter`);
+  }
+});
+
 test("shared utility bundles load", () => {
   const headers = require(path.join(rootDir, "dist", "headers.js"));
   assert.equal(typeof headers.headers, "object");
@@ -1795,6 +1836,23 @@ test("NovelCrow lists, paginates, parses Madara cards and stops repeating search
   );
   assertRequests(searchCtx, signal);
 
+  const familyCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://novelcrow.com/?s=family&post_type=wp-manga");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "search:family",
+        page: 1,
+        signal,
+        providerContext: familyCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+  assertRequests(familyCtx, signal);
+
   const noRequestCtx = createMockContext(() => {
     throw new Error("search page 2 must not hit the site");
   });
@@ -2076,8 +2134,9 @@ test("IMHentai lists, paginates categories/search and parses gallery thumbs", as
     ],
   );
   assert.equal(home[0].title, "Gallery One");
-  assert.equal(home[0].image, "https://m11.imhentai.xxx/034/hash1/thumb.jpg");
+  assert.equal(home[0].image, "https://m11.imhentai.xxx/034/hash1/cover.jpg");
   assert.equal(home[1].title, "Gallery Two");
+  assert.equal(home[1].image, "https://m11.imhentai.xxx/034/hash2/cover.jpg");
   assert.equal(home[2].title, "Alt Title");
   assertRequests(rootCtx, signal);
 
@@ -2095,6 +2154,24 @@ test("IMHentai lists, paginates categories/search and parses gallery thumbs", as
     ).length,
     3,
   );
+
+  const multiCtx = createMockContext(({ url }) => {
+    assert.ok(
+      url === "https://imhentai.xxx/tag/mother/?page=2" ||
+        url === "https://imhentai.xxx/tag/sister/?page=2",
+      `Unexpected URL ${url}`,
+    );
+    return html;
+  });
+  const merged = await posts.getPosts({
+    filter: "multi:/tag/mother/|/tag/sister/",
+    page: 2,
+    signal,
+    providerContext: multiCtx.providerContext,
+  });
+  assert.equal(merged.length, 3);
+  assert.equal(multiCtx.calls.length, 2);
+  assertRequests(multiCtx, signal);
 
   const searchCtx = createMockContext(({ url }) => {
     assert.equal(url, "https://imhentai.xxx/search/?q=dragon%20ball&page=2");
@@ -2353,10 +2430,10 @@ test("Erofus lists directory cards, paginates sorted/search filters and parses c
   assert.equal(result.length, 2);
   assert.equal(result[0].title, "Author A");
   assert.equal(result[0].link, "https://www.erofus.com/comics/various-authors/author-a");
-  assert.equal(result[0].image, "https://www.erofus.com/thumb/1/one.jpeg");
+  assert.equal(result[0].image, "https://www.erofus.com/medium/1/one.jpeg");
   assert.equal(result[1].title, "Author B");
   assert.equal(result[1].link, "https://www.erofus.com/comics/various-authors/author-b");
-  assert.equal(result[1].image, "https://www.erofus.com/thumb/2/two.jpeg");
+  assert.equal(result[1].image, "https://www.erofus.com/medium/2/two.jpeg");
   assertRequests(rootCtx, signal);
 
   const filterCtx = createMockContext(({ url }) => {
@@ -2480,7 +2557,7 @@ test("Erofus meta follows bounded nested comic directories and rejects unresolve
     "https://www.erofus.com/comics/various-authors/author-a/leaf-comic",
   );
   assert.equal(info.pages, 2);
-  assert.equal(info.image, "https://www.erofus.com/thumb/61828/one.jpeg");
+  assert.equal(info.image, "https://www.erofus.com/medium/61828/one.jpeg");
   assert.equal(info.synopsis, "Leaf description");
   assert.deepEqual(info.tags, ["various authors", "author a", "leaf comic"]);
   assertRequests(ctx, signal);
@@ -2542,7 +2619,7 @@ test("Erofus stream maps leaf thumbnails to medium full pages, fallbacks and err
   const signal = new AbortController().signal;
   const leafHtml = `
     <a href="/pic/100/one"><img src="/thumb/61828/one.jpeg"></a>
-    <a href="/pic/100/two"><img src="/thumb/61828/two.jpeg"></a>
+    <a href="/pic/100/two"><img data-src="/thumb/61828/two.jpeg" src="data:image/gif;base64,AA"></a>
     <a href="/pic/100/dup"><img src="/thumb/61828/one.jpeg"></a>
     <a href="/pic/100/logo"><img src="/thumb/61828/logo.png"></a>`;
   const ctx = createMockContext(({ url }) => {
@@ -2634,13 +2711,13 @@ test("SVSComics lists/paginates, parses movie items and searches", async () => {
         <div class="movie-item__img"><img data-src="https://read.svscomics.com/uploads/posts/2026-02/cover.webp"></div>
       </a>
       <h3 class="movie-item__title">Mega Milk</h3>
-      <div class="movie-item__meta">45,423 views</div>
+      <div class="movie-item__meta">45,423 views <span class="ratingtypeplus">22</span> rating</div>
     </div>
     <div class="movie-item">
       <a class="movie-item__link" href="https://read.svscomics.com/second-comic-2/">
         <div class="movie-item__img"><img src="https://read.svscomics.com/uploads/posts/second.webp" alt="Second Comic"></div>
       </a>
-      <div class="movie-item__meta">1,200 views</div>
+      <div class="movie-item__meta">1,200 views <span class="ratingtypeplus">0</span> rating</div>
     </div>
     <div class="movie-item">
       <a class="movie-item__link" href="/mega-milk-drah-navlag-743/"><div class="movie-item__title">Dup</div></a>
@@ -2661,8 +2738,10 @@ test("SVSComics lists/paginates, parses movie items and searches", async () => {
   assert.equal(result[0].link, "https://read.svscomics.com/mega-milk-drah-navlag-743/");
   assert.equal(result[0].image, "https://read.svscomics.com/uploads/posts/2026-02/cover.webp");
   assert.equal(result[0].views, 45423);
+  assert.equal(result[0].rating, 22);
   assert.equal(result[1].title, "Second Comic");
   assert.equal(result[1].views, 1200);
+  assert.equal(result[1].rating, undefined);
   assertRequests(rootCtx, signal);
 
   const catCtx = createMockContext(({ url }) => {
@@ -2759,6 +2838,7 @@ test("SVSComics meta extracts details and scoped chapters; stream collects galle
         <a href="https://read.svscomics.com/tags/dildo/">dildo</a>
         <a href="/tags/lesbian/">lesbian</a>
         <span>12,345 views</span>
+        <span class="ratingtypeplus">15</span>
         Chapters
         <a href="/erics-dream-1273/chapter-2/">Chapter 2 - Bimbo</a>
         <a href="/erics-dream-1273/chapter-1/">Chapter 1 - Katie</a>
@@ -2779,6 +2859,7 @@ test("SVSComics meta extracts details and scoped chapters; stream collects galle
   assert.equal(info.title, "Eric's Dream");
   assert.equal(info.image, "https://read.svscomics.com/uploads/posts/cover.webp");
   assert.equal(info.author, "corruption3dx");
+  assert.equal(info.rating, "15");
   assert.equal(info.views, 12345);
   assert.equal(info.synopsis, "A real synopsis.");
   assert.deepEqual(info.tags, ["dildo", "lesbian"]);
@@ -2965,7 +3046,11 @@ test("MyHentaiComics lists/paginates/search and parses cards with query images",
   assert.equal(result[0].link, "https://myhentaicomics.com/gallery/thumbnails/65281");
   assert.equal(
     result[0].image,
-    "https://cdn.myhentaicomics.com/mhc/images/One/thumbnail/001.jpg?23",
+    "https://cdn.myhentaicomics.com/mhc/images/One/original/001.jpg?23",
+  );
+  assert.equal(
+    result[1].image,
+    "https://cdn.myhentaicomics.com/mhc/images/Two/original/001.jpg?23",
   );
   assert.equal(result[1].title, "Comic Two");
   assert.equal(result[1].link, "https://myhentaicomics.com/gallery/thumbnails/65282");
@@ -2985,6 +3070,23 @@ test("MyHentaiComics lists/paginates/search and parses cards with query images",
     ).length,
     2,
   );
+
+  const filterSearchCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://myhentaicomics.com/search?query=incest");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "search:incest",
+        page: 1,
+        signal,
+        providerContext: filterSearchCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+  assertRequests(filterSearchCtx, signal);
 
   const searchCtx = createMockContext(({ url }) => {
     assert.equal(url, "https://myhentaicomics.com/search/2?query=family%20guy");
@@ -3834,10 +3936,11 @@ test("ILikeComix lists/searches/paginates, parses archive and post cards", async
         <img class="nrn-card-img" src="https://ilikecomix.com/comic/2026/08/Mania-33-240x360.webp" alt="Mania cover">
       </a>
       <h2 class="nrn-card-title"><a href="https://ilikecomix.com/western-eroticism/mania-melkor-mancin/">Mania [Melkor Mancin]</a></h2>
+      <div class="nrn-card-chapters"><a class="nrn-chapter-link" href="#">Chapter 44</a><a class="nrn-chapter-link" href="#">Chapter 43</a></div>
       <span class="nrn-rating-num">4.4</span>
     </article>
     <article class="nrn-manga-card">
-      <a class="nrn-card-cover" href="/3d-cgi-comics/second/"><img class="nrn-card-img" src="/comic/2020/01/second-240x360.webp" alt="Second Comic cover"></a>
+      <a class="nrn-card-cover" href="/3d-cgi-comics/second/"><img class="nrn-card-img" srcset="/comic/2020/01/second-150x230.webp 150w, /comic/2020/01/second-240x360.webp 240w" alt="Second Comic cover"></a>
       <span class="nrn-rating-num">N/A</span>
     </article>
     <article class="nrn-manga-card">
@@ -3858,10 +3961,12 @@ test("ILikeComix lists/searches/paginates, parses archive and post cards", async
   assert.equal(result[0].link, "https://ilikecomix.com/western-eroticism/mania-melkor-mancin/");
   assert.equal(result[0].image, "https://ilikecomix.com/comic/2026/08/Mania-33.webp");
   assert.equal(result[0].rating, 4.4);
+  assert.equal(result[0].chapterCount, 44);
   assert.equal(result[1].title, "Second Comic");
   assert.equal(result[1].link, "https://ilikecomix.com/3d-cgi-comics/second/");
   assert.equal(result[1].image, "https://ilikecomix.com/comic/2020/01/second.webp");
   assert.equal(result[1].rating, undefined);
+  assert.equal(result[1].chapterCount, 1);
   assertRequests(archiveCtx, signal);
 
   const defaultCtx = createMockContext(({ url }) => {
@@ -3882,7 +3987,7 @@ test("ILikeComix lists/searches/paginates, parses archive and post cards", async
   const searchHtml = `
     <article id="post-1" class="post">
       <h2 class="post-title entry-title"><a href="https://ilikecomix.com/western-eroticism/mania-melkor-mancin/">Mania [Melkor Mancin]</a></h2>
-      <img src="https://ilikecomix.com/comic/2026/08/Mania-33-240x360.webp">
+      <img src="https://ilikecomix.com/comic/2026/08/Mania-33-346x332-392x600-q72.webp">
       <p class="hdp-search-rating"><span class="screen-reader-text">Rated 4.5 out of 5 (45 ratings)</span><span aria-hidden="true">4.5</span></p>
     </article>
     <article class="post">
@@ -3983,7 +4088,7 @@ test("ILikeComix meta extracts cover/tags/rating and WMC or single chapters; str
   const detailHtml = `
     <html><head><meta name="description" content="An ILikeComix description."><meta property="og:image" content="https://ilikecomix.com/og.jpg"></head><body>
       <h1 class="post-title entry-title"><a href="https://ilikecomix.com/western-eroticism/mania/">Mania [Melkor Mancin]</a></h1>
-      <div data-post-cover="https://ilikecomix.com/comic/2026/08/Mania-33-240x360.webp"></div>
+      <div data-post-cover="https://ilikecomix.com/comic/2026/08/Mania-33-240x360.webp" data-comic-cover="https://ilikecomix.com/comic/2026/08/Mania-33.webp"></div>
       <div class="hdp-post-tags__list"><a href="/comics-tag/bigboobs/">Big Boobs</a><a href="/comics-tag/milf/">Milf</a></div>
       <span class="post-category"><a href="/c-book/western-eroticism/">Western</a></span>
       <div class="entry-content">Average 4.6 out of 5 from 12 votes</div>

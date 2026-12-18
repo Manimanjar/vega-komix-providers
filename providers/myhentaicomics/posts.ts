@@ -10,6 +10,14 @@ import {
 
 export const BASE_URL = "https://myhentaicomics.com";
 
+function originalCoverImage(raw: string, baseUrl: string): string {
+  const image = cleanPostImage(raw, baseUrl);
+  if (!image) return "";
+  // Gallery cards show the downscaled /thumbnail/ folder; the full cover and
+  // all reader pages live beside it under /original/.
+  return image.replace(/\/thumbnail\//i, "/original/");
+}
+
 export function parseComicCards(
   html: string,
   cheerio: ProviderContext["cheerio"],
@@ -41,7 +49,7 @@ export function parseComicCards(
     if (!title) return;
     seen.add(link);
 
-    const image = cleanPostImage(
+    const image = originalCoverImage(
       pickImg($a.find(".comic-thumb img, img").first(), cheerio),
       baseUrl,
     );
@@ -93,7 +101,14 @@ export async function getPosts({
 }): Promise<Post[]> {
   try {
     const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
-    const html = await fetchHtml(listUrl(filter, safePage), providerContext, signal);
+    const rawFilter = cleanText(filter || "") || "/gallery";
+    if (rawFilter.startsWith("search:")) {
+      const query = rawFilter.slice(7).trim();
+      if (!query) return [];
+      const html = await fetchHtml(searchUrl(query, safePage), providerContext, signal);
+      return parseComicCards(html, providerContext.cheerio, "myhentaicomics", BASE_URL);
+    }
+    const html = await fetchHtml(listUrl(rawFilter, safePage), providerContext, signal);
     return parseComicCards(html, providerContext.cheerio, "myhentaicomics", BASE_URL);
   } catch (error) {
     if (signal?.aborted || isAbortError(error, signal)) throw error;

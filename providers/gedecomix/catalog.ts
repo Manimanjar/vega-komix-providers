@@ -7,6 +7,8 @@ export const catalog: CatalogList = [
   { title: "Trending", filter: "/porn-comics/?m_orderby=trending" },
   { title: "Western", filter: "/comics-genre/western/" },
   { title: "3D", filter: "/comics-genre/3d/" },
+  { title: "Incest", filter: "/comics-tag/incest/" },
+  { title: "Family", filter: "/comics-tag/family/" },
   { title: "Hentai Manga", filter: "/comics-genre/hentai-manga/" },
   { title: "Cartoon", filter: "/comics-genre/cartoon/" },
   { title: "Furry", filter: "/comics-genre/furry/" },

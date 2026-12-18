@@ -5,16 +5,13 @@ import {
   cleanComicImage,
   fetchHtml,
   isJunkImage,
+  pickImg,
   toPageStreams,
   uniqueImages,
 } from "../comicUtils";
-import { BASE_URL } from "./posts";
+import { BASE_URL, toMediumUrl } from "./posts";
 
-export function toMediumUrl(raw: string): string {
-  const resolved = resolveUrl(raw, BASE_URL);
-  if (!/^https?:\/\//i.test(resolved)) return "";
-  return resolved.replace(/\/thumb\//i, "/medium/");
-}
+export { toMediumUrl };
 
 function collectLeafPages(html: string, providerContext: ProviderContext): string[] {
   const $ = providerContext.cheerio.load(html);
@@ -25,8 +22,8 @@ function collectLeafPages(html: string, providerContext: ProviderContext): strin
   // same path under /thumb/, and the full image lives under /medium/.
   $("a[href*='/pic/']").each((_: number, el: any) => {
     const $a = $(el);
-    const img = $a.find("img[src^='/thumb/'], img[src*='/thumb/'], img").first();
-    const raw = img.attr("src") || "";
+    const img = $a.find("img[src^='/thumb/'], img[src*='/thumb/'], img[data-src*='/thumb/'], img").first();
+    const raw = pickImg(img, providerContext.cheerio);
     if (!raw.includes("/thumb/")) return;
     const full = cleanComicImage(toMediumUrl(raw), BASE_URL);
     if (!full || isJunkImage(full) || seen.has(full)) return;
@@ -35,8 +32,8 @@ function collectLeafPages(html: string, providerContext: ProviderContext): strin
   });
 
   if (images.length === 0) {
-    $("img[src^='/thumb/'], img[src*='/thumb/']").each((_: number, el: any) => {
-      const raw = $(el).attr("src") || "";
+    $("img[src^='/thumb/'], img[src*='/thumb/'], img[data-src*='/thumb/']").each((_: number, el: any) => {
+      const raw = pickImg($(el), providerContext.cheerio);
       const full = cleanComicImage(toMediumUrl(raw), BASE_URL);
       if (!full || isJunkImage(full) || seen.has(full)) return;
       seen.add(full);
@@ -46,8 +43,8 @@ function collectLeafPages(html: string, providerContext: ProviderContext): strin
 
   // Direct viewer image pages already contain /medium/ images.
   if (images.length === 0) {
-    $("img[src^='/medium/'], img[src*='/medium/']").each((_: number, el: any) => {
-      const raw = $(el).attr("src") || "";
+    $("img[src^='/medium/'], img[src*='/medium/'], img[data-src*='/medium/']").each((_: number, el: any) => {
+      const raw = pickImg($(el), providerContext.cheerio);
       const full = cleanComicImage(resolveUrl(raw, BASE_URL), BASE_URL);
       if (!full || isJunkImage(full) || seen.has(full)) return;
       seen.add(full);

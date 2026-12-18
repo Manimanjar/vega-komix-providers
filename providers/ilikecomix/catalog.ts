@@ -6,6 +6,8 @@ export const catalog: CatalogList = [
   { title: "Hentai Comics", filter: "/c-book/simply-nhentai/" },
   { title: "Interracial", filter: "/c-book/fakku-interracial/" },
   { title: "Furry", filter: "/c-book/furry-toon/" },
+  { title: "Incest", filter: "/comics-tag/incest/" },
+  { title: "Family", filter: "/comics-tag/family/" },
 ];
 
 export const genres: CatalogList = catalog;

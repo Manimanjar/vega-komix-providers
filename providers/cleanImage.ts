@@ -40,10 +40,9 @@ export function cleanHighResImageUrl(url: string): string {
     return "";
   }
 
-  // 1. Strip WordPress & CDN dimension suffixes from filename before extension
-  // e.g., -scaled, -scaled-1200x800, -350x476, -193x278, -1200x800
-  clean = clean.replace(/-scaled(?:-\d+x\d+)?(\.[a-zA-Z0-9]+)(\?|#|$)/i, "$1$2");
-  clean = clean.replace(/-\d+x\d+(\.[a-zA-Z0-9]+)(\?|#|$)/i, "$1$2");
+  // 1. Strip WordPress & CDN dimension / quality suffixes from filename before extension
+  // e.g., -scaled, -scaled-1200x800, -350x476, -346x332-392x600-q72
+  clean = clean.replace(/(?:-scaled|-\d+x\d+|-q\d+)+(\.[a-zA-Z0-9]+)(\?|#|$)/i, "$1$2");
 
   // 2. Strip CDN downscaling & quality reduction query parameters
   const isProtocolRelative = clean.startsWith("//");

@@ -79,6 +79,10 @@ function listUrl(filter: string, page: number): string {
   return `${slashPath}/page/${page}/`;
 }
 
+function searchUrl(query: string): string {
+  return `${BASE_URL}/?s=${encodeURIComponent(query)}&post_type=wp-manga`;
+}
+
 export async function getPosts({
   filter = "/",
   page = 1,
@@ -92,7 +96,15 @@ export async function getPosts({
 }): Promise<Post[]> {
   try {
     const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
-    const html = await fetchHtml(listUrl(filter, safePage), providerContext, signal);
+    const rawFilter = cleanText(filter || "/") || "/";
+    if (rawFilter.startsWith("search:")) {
+      const query = rawFilter.slice(7).trim();
+      // NovelCrow's search returns one fixed result page; page=2 repeats page 1.
+      if (!query || safePage > 1) return [];
+      const html = await fetchHtml(searchUrl(query), providerContext, signal);
+      return parseMadaraPosts(html, providerContext.cheerio, "novelcrow", BASE_URL);
+    }
+    const html = await fetchHtml(listUrl(rawFilter, safePage), providerContext, signal);
     return parseMadaraPosts(html, providerContext.cheerio, "novelcrow", BASE_URL);
   } catch (error) {
     if (signal?.aborted || isAbortError(error, signal)) throw error;
@@ -118,8 +130,7 @@ export async function getSearchPosts({
   // the site and would repeat page 1, so stop after the first page.
   if (safePage > 1) return [];
   try {
-    const url = `${BASE_URL}/?s=${encodeURIComponent(query)}&post_type=wp-manga`;
-    const html = await fetchHtml(url, providerContext, signal);
+    const html = await fetchHtml(searchUrl(query), providerContext, signal);
     return parseMadaraPosts(html, providerContext.cheerio, "novelcrow", BASE_URL);
   } catch (error) {
     if (signal?.aborted || isAbortError(error, signal)) throw error;

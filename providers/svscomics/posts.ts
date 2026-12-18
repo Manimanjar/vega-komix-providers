@@ -13,6 +13,13 @@ function parseViews(text: string): number | undefined {
   return Number.isFinite(value) ? value : undefined;
 }
 
+function parseRating($el: any): number | undefined {
+  const raw = cleanText($el.find(".ratingtypeplus").first().text());
+  if (!raw) return undefined;
+  const value = parseFloat(raw.replace(/[^\d.-]/g, ""));
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 export function parseMovieItems(
   html: string,
   cheerio: ProviderContext["cheerio"],
@@ -41,6 +48,7 @@ export function parseMovieItems(
     const image = cleanPostImage(pickImg(imgEl, cheerio), baseUrl);
     const metaText = cleanText($el.find(".movie-item__meta").text());
     const views = parseViews(metaText);
+    const rating = parseRating($el);
 
     posts.push({
       title,
@@ -48,7 +56,9 @@ export function parseMovieItems(
       image,
       poster: image,
       cover: image,
+      cornerTag: rating !== undefined ? `${rating}★` : undefined,
       provider: providerValue,
+      rating,
       views,
       chapterCount: 1,
     });

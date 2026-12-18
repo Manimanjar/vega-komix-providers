@@ -1,9 +1,8 @@
 import { Post, ProviderContext } from "../types";
-import { isAbortError, resolveUrl } from "../http";
+import { extractChapterNumber, isAbortError, resolveUrl } from "../http";
 import { throwProviderError } from "../providerErrors";
 import {
   cleanComicImage,
-  cleanPostImage,
   cleanText,
   fetchHtml,
   pickImg,
@@ -11,16 +10,8 @@ import {
 
 export const BASE_URL = "https://ilikecomix.com";
 
-function stripSizeSuffix(url: string): string {
-  return url.replace(
-    /-\d+x\d+(?:-q\d+)?(?=\.(?:jpe?g|png|webp|gif)(?:$|\?))/i,
-    "",
-  );
-}
-
 function cleanIlikeImage(raw: string, baseUrl: string): string {
-  const clean = cleanComicImage(raw, baseUrl);
-  return clean ? stripSizeSuffix(clean) : "";
+  return cleanComicImage(raw, baseUrl);
 }
 
 function parseRating(text: string): number | undefined {
@@ -74,6 +65,16 @@ export function parseArchiveCards(
     const rating = parseRating(
       cleanText($el.find(".nrn-rating-num").first().text()),
     );
+    const latestChapterText =
+      cleanText($el.find(".nrn-card-chapters .nrn-chapter-link").first().text()) ||
+      cleanText($el.find(".nrn-card-chapters").first().text());
+    const parsedChapter = latestChapterText
+      ? extractChapterNumber(latestChapterText)
+      : undefined;
+    const chapterCount =
+      parsedChapter !== undefined && Number.isFinite(parsedChapter) && parsedChapter > 0
+        ? Math.max(1, Math.floor(parsedChapter))
+        : 1;
 
     posts.push({
       title,
@@ -83,7 +84,8 @@ export function parseArchiveCards(
       cover: image,
       provider: providerValue,
       rating,
-      chapterCount: 1,
+      chapterCount,
+      tag: latestChapterText || undefined,
     });
   });
 
@@ -170,7 +172,16 @@ export async function getPosts({
 }): Promise<Post[]> {
   try {
     const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
-    const html = await fetchHtml(listUrl(filter, safePage), providerContext, signal);
+    const rawFilter = cleanText(filter || "") || "/c-book/western-eroticism/";
+    if (rawFilter.startsWith("search:")) {
+      const query = rawFilter.slice(7).trim();
+      if (!query) return [];
+      const html = await fetchHtml(searchUrl(query, safePage), providerContext, signal);
+      const searchCards = parseSearchCards(html, providerContext.cheerio, "ilikecomix", BASE_URL);
+      if (searchCards.length > 0) return searchCards;
+      return parseArchiveCards(html, providerContext.cheerio, "ilikecomix", BASE_URL);
+    }
+    const html = await fetchHtml(listUrl(rawFilter, safePage), providerContext, signal);
     const cards = parseArchiveCards(html, providerContext.cheerio, "ilikecomix", BASE_URL);
     if (cards.length > 0) return cards;
     return parseSearchCards(html, providerContext.cheerio, "ilikecomix", BASE_URL);

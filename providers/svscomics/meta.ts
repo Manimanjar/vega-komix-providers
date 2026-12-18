@@ -98,6 +98,9 @@ export async function getMeta({
       "Read this comic on SVSComics.";
     const author = parseAuthor(mainText) || "SVSComics";
     const views = parseViews(mainText);
+    const ratingRaw = cleanText($(".ratingtypeplus").first().text());
+    const ratingVal = ratingRaw ? parseFloat(ratingRaw.replace(/[^\d.-]/g, "")) : NaN;
+    const rating = Number.isFinite(ratingVal) && ratingVal > 0 ? String(ratingVal) : undefined;
 
     const tags: string[] = [];
     const seenTags = new Set<string>();
@@ -139,6 +142,7 @@ export async function getMeta({
       type: "comic",
       author,
       tags,
+      rating,
       views,
       totalChapters: directLinks.length,
       linkList: [{ title: "Chapters", directLinks }],

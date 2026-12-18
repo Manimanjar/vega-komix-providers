@@ -2,7 +2,7 @@ import { Info, Link, ProviderContext } from "../types";
 import { isAbortError, resolveUrl } from "../http";
 import { throwProviderError } from "../providerErrors";
 import { cleanPostImage, cleanText, fetchHtml, pickImg } from "../comicUtils";
-import { BASE_URL } from "./posts";
+import { BASE_URL, toMediumUrl } from "./posts";
 
 function titleFromSegments(url: string): string {
   try {
@@ -104,8 +104,11 @@ export async function getMeta({
       cleanText($("img[src^='/thumb/']").first().attr("alt") || "");
     if (!title) throw new Error(`Erofus comic ${fullUrl} did not contain a title`);
 
-    const firstImg = $("img[src^='/thumb/'], img[src^='/medium/']").first();
-    const image = cleanPostImage(pickImg(firstImg, providerContext.cheerio), BASE_URL);
+    const firstImg = $("img[src^='/thumb/'], img[src^='/medium/'], img[data-src^='/thumb/'], img[data-src^='/medium/']").first();
+    const rawImage = pickImg(firstImg, providerContext.cheerio);
+    const image = rawImage
+      ? cleanPostImage(toMediumUrl(rawImage, BASE_URL), BASE_URL)
+      : "";
 
     const picLinks = new Set<string>();
     $("a[href^='/pic/'], a[href*='/pic/']").each((_: number, el: any) => {

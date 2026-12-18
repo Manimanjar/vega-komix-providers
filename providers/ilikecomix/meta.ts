@@ -9,13 +9,6 @@ import {
 
 export const BASE_URL = "https://ilikecomix.com";
 
-function stripSizeSuffix(url: string): string {
-  return url.replace(
-    /-\d+x\d+(?:-q\d+)?(?=\.(?:jpe?g|png|webp|gif)(?:$|\?))/i,
-    "",
-  );
-}
-
 function parseRatingFromContent($: any): string | undefined {
   const clone = $(".entry-content, #content").first().clone();
   clone.find("script, style, ins, iframe").remove();
@@ -91,9 +84,10 @@ export async function getMeta({
     }
 
     const coverRaw =
+      cleanText($("[data-comic-cover]").first().attr("data-comic-cover") || "") ||
       cleanText($("[data-post-cover]").first().attr("data-post-cover") || "") ||
       cleanText($('meta[property="og:image"]').attr("content") || "");
-    const image = stripSizeSuffix(cleanComicImage(coverRaw, BASE_URL));
+    const image = cleanComicImage(coverRaw, BASE_URL);
 
     const synopsis =
       cleanText($('meta[name="description"]').attr("content") || "") ||
