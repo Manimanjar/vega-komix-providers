@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-11-16T06:48:26.511Z",
+  "updatedAt": "2026-12-18T01:30:00.000Z",
   "domains": {
     "mangadex.org": "mangadex.org",
     "uploads.mangadex.org": "uploads.mangadex.org",
@@ -19,7 +19,29 @@
     "hentaifox.com": "hentaifox.com",
     "multporn.net": "multporn.net",
     "kingcomix.com": "kingcomix.com",
-    "e-hentai.org": "e-hentai.org"
+    "e-hentai.org": "e-hentai.org",
+    "allporncomics.co": "allporncomics.co",
+    "www.allporncomics.co": "allporncomics.co",
+    "www.allporncomic.com": "allporncomic.com",
+    "cdn.allporncomics.co": "cdn.allporncomics.co",
+    "novelcrow.com": "novelcrow.com",
+    "www.novelcrow.com": "novelcrow.com",
+    "imhentai.xxx": "imhentai.xxx",
+    "www.imhentai.xxx": "imhentai.xxx",
+    "m11.imhentai.xxx": "imhentai.xxx",
+    "erofus.com": "erofus.com",
+    "www.erofus.com": "erofus.com",
+    "read.svscomics.com": "read.svscomics.com",
+    "svscomics.com": "read.svscomics.com",
+    "myhentaicomics.com": "myhentaicomics.com",
+    "www.myhentaicomics.com": "myhentaicomics.com",
+    "cdn.myhentaicomics.com": "myhentaicomics.com",
+    "mycomicsxxx.com": "mycomicsxxx.com",
+    "www.mycomicsxxx.com": "mycomicsxxx.com",
+    "gedecomix.com": "gedecomix.com",
+    "www.gedecomix.com": "gedecomix.com",
+    "ilikecomix.com": "ilikecomix.com",
+    "www.ilikecomix.com": "ilikecomix.com"
   },
   "mirrors": {
     "mangadex": [
@@ -32,6 +54,7 @@
     ],
     "allporncomic": [
       "https://allporncomic.com",
+      "https://allporncomics.co",
       "https://cdn.allporncomic.com"
     ],
     "hentaiser": [
@@ -55,6 +78,30 @@
     ],
     "ehentai": [
       "https://e-hentai.org"
+    ],
+    "novelcrow": [
+      "https://novelcrow.com"
+    ],
+    "imhentai": [
+      "https://imhentai.xxx"
+    ],
+    "erofus": [
+      "https://www.erofus.com"
+    ],
+    "svscomics": [
+      "https://read.svscomics.com"
+    ],
+    "myhentaicomics": [
+      "https://myhentaicomics.com"
+    ],
+    "mycomicsxxx": [
+      "https://mycomicsxxx.com"
+    ],
+    "gedecomix": [
+      "https://gedecomix.com"
+    ],
+    "ilikecomix": [
+      "https://ilikecomix.com"
     ]
   }
 }

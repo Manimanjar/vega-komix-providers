@@ -1,5 +1,10 @@
 import { PageImage, ProviderContext } from "../types";
-import { BASE_URL, cleanThumbnailUrl, fetchWithWafFallback } from "./posts";
+import {
+  BASE_URL,
+  cleanThumbnailUrl,
+  fetchAllPornComicPage,
+  rewriteToBaseUrl,
+} from "./posts";
 import {
   extractChapterNumber,
   isAbortError,
@@ -34,12 +39,17 @@ export async function getStream({
   isDownload?: boolean;
 }): Promise<any[]> {
   try {
-    const fullUrl = resolveUrl(link, BASE_URL);
-    if (!/^https?:\/\//i.test(fullUrl)) {
+    const requestedUrl = resolveUrl(link, BASE_URL);
+    if (!/^https?:\/\//i.test(requestedUrl)) {
       throw new Error(`Invalid AllPornComic chapter link: ${link}`);
     }
 
-    const collectPages = (html: string, pages: PageImage[], seen: Set<string>) => {
+    const collectPages = (
+      html: string,
+      baseUrl: string,
+      pages: PageImage[],
+      seen: Set<string>,
+    ) => {
       const $doc = providerContext.cheerio.load(html);
       const selector = [
         ".reading-content img",
@@ -52,7 +62,7 @@ export async function getStream({
         const rawSrc = pickImageSource($doc(el));
         if (!rawSrc || !isReaderImageUrl(rawSrc)) return;
 
-        const resolved = resolveUrl(rawSrc, BASE_URL);
+        const resolved = rewriteToBaseUrl(rawSrc, baseUrl);
         const cleanSrc = cleanThumbnailUrl(resolved);
         if (
           !/^https?:\/\//i.test(cleanSrc) ||
@@ -67,8 +77,8 @@ export async function getStream({
           index: pages.length,
           imageUrl: cleanSrc,
           headers: {
-            Referer: `${BASE_URL}/`,
-            Origin: BASE_URL,
+            Referer: `${baseUrl}/`,
+            Origin: baseUrl,
             "User-Agent":
               "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
           },
@@ -79,27 +89,30 @@ export async function getStream({
     const pages: PageImage[] = [];
     const seenUrls = new Set<string>();
 
-    const html = await fetchWithWafFallback(
-      fullUrl,
+    const fetched = await fetchAllPornComicPage(
+      requestedUrl,
       providerContext,
       signal,
       true,
     );
-    collectPages(html, pages, seenUrls);
+    const firstBaseUrl = fetched.baseUrl;
+    collectPages(fetched.html, firstBaseUrl, pages, seenUrls);
 
     if (pages.length === 0) {
       // A chapter page normally contains reader images directly. If the link
       // is a series page instead, follow its oldest chapter (not the latest).
-      const $ = providerContext.cheerio.load(html);
+      const $ = providerContext.cheerio.load(fetched.html);
       const chapters: { link: string; chapterNumber?: number; index: number }[] =
         [];
-      const seenChapterLinks = new Set<string>([fullUrl]);
+      const seenChapterLinks = new Set<string>([
+        rewriteToBaseUrl(requestedUrl, firstBaseUrl),
+      ]);
       $(
-        "li.wp-manga-chapter a, .wp-manga-chapter a, .version-chap li a, .listing-chapters_wrap a",
+        "li.wp-manga-chapter a, .wp-manga-chapter a, .version-chap li a, .listing-chapters_wrap a, #init-links a[href*='/chapter-'], .nav-links a[href*='/chapter-']",
       ).each((index, el) => {
         const rawHref = $(el).attr("href")?.trim();
         if (!rawHref) return;
-        const chapterUrl = resolveUrl(rawHref, BASE_URL);
+        const chapterUrl = rewriteToBaseUrl(rawHref, firstBaseUrl);
         if (
           !/^https?:\/\//i.test(chapterUrl) ||
           seenChapterLinks.has(chapterUrl)
@@ -108,9 +121,15 @@ export async function getStream({
         }
         seenChapterLinks.add(chapterUrl);
         const title = $(el).text().trim();
+        const urlNumber = chapterUrl.match(/chapter[-/](\d+(?:[.-]\d+)?)/i);
+        const parsedNumber = urlNumber
+          ? parseFloat(urlNumber[1].replace("-", "."))
+          : undefined;
         chapters.push({
           link: chapterUrl,
-          chapterNumber: extractChapterNumber(title),
+          chapterNumber:
+            extractChapterNumber(title) ??
+            (Number.isFinite(parsedNumber) ? parsedNumber : undefined),
           index,
         });
       });
@@ -124,18 +143,23 @@ export async function getStream({
       });
       const firstChapter = chapters[0]?.link;
       if (firstChapter) {
-        const chapterHtml = await fetchWithWafFallback(
+        const chapterFetched = await fetchAllPornComicPage(
           firstChapter,
           providerContext,
           signal,
           false,
         );
-        collectPages(chapterHtml, pages, seenUrls);
+        collectPages(
+          chapterFetched.html,
+          chapterFetched.baseUrl,
+          pages,
+          seenUrls,
+        );
       }
     }
 
     if (pages.length === 0) {
-      throw new Error(`No reader pages found on AllPornComic page ${fullUrl}`);
+      throw new Error(`No reader pages found on AllPornComic page ${requestedUrl}`);
     }
 
     return pages.map((page, index) => ({

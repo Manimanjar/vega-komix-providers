@@ -20,10 +20,10 @@
   {
     "display_name": "AllPornComic",
     "value": "allporncomic",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "icon": "https://allporncomic.com/favicon.ico",
     "type": "comic",
-    "hasSettings": false,
+    "hasSettings": true,
     "disabled": false
   },
   {
@@ -76,6 +76,78 @@
     "value": "ehentai",
     "version": "1.5.0",
     "icon": "https://e-hentai.org/favicon.ico",
+    "type": "comic",
+    "hasSettings": false,
+    "disabled": false
+  },
+  {
+    "display_name": "NovelCrow",
+    "value": "novelcrow",
+    "version": "1.0.0",
+    "icon": "https://novelcrow.com/favicon.ico",
+    "type": "comic",
+    "hasSettings": false,
+    "disabled": false
+  },
+  {
+    "display_name": "IMHentai",
+    "value": "imhentai",
+    "version": "1.0.0",
+    "icon": "https://imhentai.xxx/favicon.ico",
+    "type": "comic",
+    "hasSettings": false,
+    "disabled": false
+  },
+  {
+    "display_name": "Erofus",
+    "value": "erofus",
+    "version": "1.0.0",
+    "icon": "https://www.erofus.com/favicon.ico",
+    "type": "comic",
+    "hasSettings": false,
+    "disabled": false
+  },
+  {
+    "display_name": "SVSComics",
+    "value": "svscomics",
+    "version": "1.0.0",
+    "icon": "https://read.svscomics.com/favicon.ico",
+    "type": "comic",
+    "hasSettings": false,
+    "disabled": false
+  },
+  {
+    "display_name": "MyHentaiComics",
+    "value": "myhentaicomics",
+    "version": "1.0.0",
+    "icon": "https://myhentaicomics.com/favicon.ico",
+    "type": "comic",
+    "hasSettings": false,
+    "disabled": false
+  },
+  {
+    "display_name": "MyComicsXXX",
+    "value": "mycomicsxxx",
+    "version": "1.0.0",
+    "icon": "https://mycomicsxxx.com/favicon.ico",
+    "type": "comic",
+    "hasSettings": false,
+    "disabled": false
+  },
+  {
+    "display_name": "GedeComix",
+    "value": "gedecomix",
+    "version": "1.0.0",
+    "icon": "https://gedecomix.com/favicon.ico",
+    "type": "comic",
+    "hasSettings": false,
+    "disabled": false
+  },
+  {
+    "display_name": "ILikeComix",
+    "value": "ilikecomix",
+    "version": "1.0.0",
+    "icon": "https://ilikecomix.com/favicon.ico",
     "type": "comic",
     "hasSettings": false,
     "disabled": false

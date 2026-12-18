@@ -513,6 +513,140 @@ test("AllPornComic meta fetches chapters via AJAX with signal and sorts them; st
   );
 });
 
+test("AllPornComic fails over from .com to .co, rewrites links, and remembers the working domain", async () => {
+  const posts = load("allporncomic", "posts");
+  const settings = load("allporncomic", "settings");
+  const signal = new AbortController().signal;
+
+  // Rewriting between the two permalink schemes.
+  assert.equal(
+    posts.rewriteToBaseUrl("https://allporncomic.com/porncomic/test-comic/", "https://allporncomics.co"),
+    "https://allporncomics.co/manga/test-comic/",
+  );
+  assert.equal(
+    posts.rewriteToBaseUrl("https://allporncomics.co/comic-genre/incest/", "https://allporncomic.com"),
+    "https://allporncomic.com/porncomic-genre/inceste/",
+  );
+  assert.equal(
+    posts.rewriteToBaseUrl("https://allporncomics.co/popular-comics/page/2/", "https://allporncomic.com"),
+    "https://allporncomic.com/porncomic/page/2/?m_orderby=views",
+  );
+
+  const coCard = `
+    <div class="page-item-detail">
+      <div class="item-thumb"><a href="https://allporncomics.co/manga/co-comic/" title="Co Comic">
+        <img data-src="https://cdn.allporncomics.co/co.jpg">
+      </a></div>
+      <div class="post-title"><h3><a href="/manga/co-comic/">Co Comic</a></h3></div>
+    </div>`;
+  const ctx = createMockContext(({ url }) => {
+    if (url.includes("allporncomic.com")) {
+      throw new Error("connect ECONNREFUSED");
+    }
+    if (url.includes("/page/2/")) {
+      assert.ok(url.startsWith("https://allporncomics.co/latest/page/2/"), url);
+    } else {
+      assert.equal(url, "https://allporncomics.co/latest/");
+    }
+    return coCard;
+  });
+  const result = await posts.getPosts({
+    filter: "/porncomic/?m_orderby=latest",
+    page: 2,
+    signal,
+    providerContext: ctx.providerContext,
+  });
+  assert.equal(result.length, 1);
+  assert.equal(result[0].title, "Co Comic");
+  assert.equal(result[0].link, "https://allporncomics.co/manga/co-comic/");
+  assert.deepEqual(
+    ctx.calls.map((c) => c.url),
+    [
+      "https://allporncomic.com/porncomic/page/2/?m_orderby=latest",
+      "https://allporncomics.co/latest/page/2/",
+    ],
+  );
+  assert.equal(
+    await ctx.providerContext.kvStore.get(settings.ACTIVE_DOMAIN_KEY),
+    "https://allporncomics.co",
+  );
+
+  // Next request starts on the remembered working mirror.
+  const again = await posts.getPosts({
+    filter: "/porncomic/?m_orderby=latest",
+    page: 1,
+    signal,
+    providerContext: ctx.providerContext,
+  });
+  assert.equal(again.length, 1);
+  assert.equal(ctx.calls[ctx.calls.length - 1].url, "https://allporncomics.co/latest/");
+});
+
+test("AllPornComic manual mode uses only the selected domain; auto prefers the selected domain first", async () => {
+  const posts = load("allporncomic", "posts");
+  const settings = load("allporncomic", "settings");
+  const signal = new AbortController().signal;
+  const card = `<div class="page-item-detail"><div class="item-thumb"><a href="https://allporncomic.com/porncomic/x/" title="X"><img src="https://cdn.allporncomic.com/x.jpg"></a></div><div class="post-title"><h3><a href="https://allporncomic.com/porncomic/x/">X</a></h3></div></div>`;
+
+  // Manual mode on the mirror: a failure must NOT silently switch to .com.
+  const manualKv = createKvStore({
+    [settings.DOMAIN_MODE_KEY]: "manual",
+    [settings.PREFERRED_DOMAIN_KEY]: "allporncomics.co",
+  });
+  const manualCtx = createMockContext(() => { throw new Error("down"); }, { kvStore: manualKv });
+  await expectReject(() =>
+    posts.getPosts({ filter: "/porncomic/", page: 1, signal, providerContext: manualCtx.providerContext }),
+  );
+  assert.deepEqual(
+    manualCtx.calls.map((c) => c.url),
+    ["https://allporncomics.co/latest/"],
+  );
+
+  // Auto mode with .co preferred tries .co first and rewrites before requesting.
+  const autoKv = createKvStore({
+    [settings.DOMAIN_MODE_KEY]: "auto",
+    [settings.PREFERRED_DOMAIN_KEY]: "allporncomics.co",
+  });
+  const autoCtx = createMockContext(() => card, { kvStore: autoKv });
+  const got = await posts.getPosts({
+    filter: "/porncomic/?m_orderby=views",
+    page: 1,
+    signal,
+    providerContext: autoCtx.providerContext,
+  });
+  assert.equal(got.length, 1);
+  assert.equal(got[0].link, "https://allporncomics.co/manga/x/");
+  assert.deepEqual(
+    autoCtx.calls.map((c) => c.url),
+    ["https://allporncomics.co/popular-comics/"],
+  );
+  assert.equal(await autoKv.get(settings.ACTIVE_DOMAIN_KEY), "https://allporncomics.co");
+
+  // Settings schema advertises the mode and preferred domain controls.
+  const schema = await settings.getSettingsSchema({});
+  assert.deepEqual(schema.map((f) => f.key), ["domainMode", "preferredDomain"]);
+});
+
+test("AllPornComic WAF challenge failover shares one WebView budget across both domains", async () => {
+  const posts = load("allporncomic", "posts");
+  const signal = new AbortController().signal;
+  const challenge = "<html><title>Just a moment...</title></html>";
+  const ctx = createMockContext(() => challenge, {
+    openWebView: async () => ({
+      data: challenge,
+      cookies: "cf_clearance=1",
+      cookieMap: {},
+      userAgent: "UA",
+      url: "https://allporncomic.com/",
+    }),
+  });
+  await expectReject(() =>
+    posts.getPosts({ filter: "/porncomic/", page: 1, signal, providerContext: ctx.providerContext }),
+  );
+  assert.equal(ctx.openWebViewCalls.length, 1);
+  assert.equal(ctx.openWebViewCalls[0].url, "https://allporncomic.com/porncomic/");
+});
+
 // ---------------------------------------------------------------------------
 // E-Hentai
 // ---------------------------------------------------------------------------
@@ -1589,6 +1723,2429 @@ test("MultPorn stream prefers Juicebox largeImageURL, falls back to full-size DO
       }),
     /No pages found on MultPorn page.*Juicebox XML failed/i,
   );
+});
+
+// ---------------------------------------------------------------------------
+// NovelCrow
+// ---------------------------------------------------------------------------
+
+test("NovelCrow lists, paginates, parses Madara cards and stops repeating search pages", async () => {
+  const posts = load("novelcrow", "posts");
+  const signal = new AbortController().signal;
+  const html = `
+    <div class="page-item-detail" data-post-id="11">
+      <div class="item-thumb"><a href="/comic/one/" title="One"><img data-src="https://cdn.novelcrow.com/one-350x476.jpg?resize=350,476&token=a"></a></div>
+      <div class="post-title"><h3><a href="/comic/one/">One Comic</a></h3></div>
+      <span class="score">4.6</span>
+      <div class="list-chapter"><div class="chapter-item"><a href="/comic/one/chapter-3/">Chapter 3</a></div></div>
+    </div>
+    <div class="page-item-detail" data-post-id="12">
+      <div class="item-thumb"><a href="https://novelcrow.com/comic/two/"><img src="https://cdn.novelcrow.com/two.jpg"></a></div>
+      <div class="post-title"><h3><a href="https://novelcrow.com/comic/two/">Two Comic</a></h3></div>
+      <span class="score">0</span>
+      <div class="list-chapter"><div class="chapter-item"><a href="/comic/two/chapter-12/">Chapter 12</a></div></div>
+    </div>
+    <div class="page-item-detail"><div class="item-thumb"><a href="/comic/no-title/"><img src="https://cdn.novelcrow.com/x.jpg"></a></div></div>
+    <div class="page-item-detail"><div class="item-thumb"><a href="/comic/one/"><img src="https://cdn.novelcrow.com/dup.jpg"></a></div><div class="post-title"><h3><a href="/comic/one/">Duplicate</a></h3></div></div>`;
+  const ctx = createMockContext(({ url }) => {
+    assert.equal(url, "https://novelcrow.com/comic-genre/western-v2/page/2/");
+    return html;
+  });
+  const result = await posts.getPosts({
+    filter: "/comic-genre/western-v2/",
+    page: 2,
+    signal,
+    providerContext: ctx.providerContext,
+  });
+  assert.equal(result.length, 2);
+  assert.equal(result[0].title, "One Comic");
+  assert.equal(result[0].link, "https://novelcrow.com/comic/one/");
+  assert.equal(result[0].rating, 4.6);
+  assert.equal(result[0].chapterCount, 3);
+  assert.equal(result[0].tag, "Chapter 3");
+  assert.equal(result[0].image, "https://cdn.novelcrow.com/one.jpg?token=a");
+  assert.equal(result[1].title, "Two Comic");
+  assert.equal(result[1].rating, undefined);
+  assert.equal(result[1].chapterCount, 12);
+  assertRequests(ctx, signal);
+
+  const rootCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://novelcrow.com/page/2/");
+    return html;
+  });
+  assert.equal(
+    (await posts.getPosts({ filter: "/", page: 2, providerContext: rootCtx.providerContext })).length,
+    2,
+  );
+
+  const searchCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://novelcrow.com/?s=mania%20comic&post_type=wp-manga");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getSearchPosts({
+        searchQuery: " mania comic ",
+        page: 1,
+        signal,
+        providerContext: searchCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+  assertRequests(searchCtx, signal);
+
+  const noRequestCtx = createMockContext(() => {
+    throw new Error("search page 2 must not hit the site");
+  });
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: "mania",
+      page: 2,
+      providerContext: noRequestCtx.providerContext,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: "   ",
+      page: 1,
+      providerContext: noRequestCtx.providerContext,
+    }),
+    [],
+  );
+  assert.equal(noRequestCtx.calls.length, 0);
+
+  const errCtx = createMockContext(() => {
+    throw httpError(404, "missing");
+  });
+  await expectReject(
+    () => posts.getPosts({ filter: "/", page: 1, providerContext: errCtx.providerContext }),
+    /NovelCrow getPosts failed/i,
+  );
+  await expectReject(
+    () =>
+      posts.getSearchPosts({
+        searchQuery: "x",
+        page: 1,
+        providerContext: errCtx.providerContext,
+      }),
+    /NovelCrow getSearchPosts failed/i,
+  );
+
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      posts.getPosts({
+        filter: "/",
+        page: 1,
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+test("NovelCrow meta sorts chapters, falls back to AJAX and stream filters reader images", async () => {
+  const meta = load("novelcrow", "meta");
+  const stream = load("novelcrow", "stream");
+  const signal = new AbortController().signal;
+  const detailHtml = `
+    <html><head><title>Fallback | NovelCrow</title></head><body>
+      <div class="post-title"><h1>Hell Match</h1></div>
+      <div class="summary_image"><img data-src="https://cdn.novelcrow.com/cover.jpg"></div>
+      <div class="description-summary"><div class="summary__content">A real synopsis.</div></div>
+      <span class="score">4.4</span>
+      <div class="genres-content"><a href="/genre/western/">Western</a><a href="/genre/anal/">Anal</a></div>
+      <div class="post-content_item"><div class="summary-heading">Artists</div><div class="summary-content">Jane Doe</div></div>
+      <div class="post-content_item"><div class="summary-heading">Status</div><div class="summary-content">OnGoing</div></div>
+      <div class="post-content_item"><div class="summary-heading">Rank</div><div class="summary-content">N/A, it has 4.2K views</div></div>
+      <ul class="listing-chapters_wrap">
+        <li class="wp-manga-chapter"><a href="/comic/hell/chapter-2/">Chapter 2</a></li>
+        <li class="wp-manga-chapter"><a href="/comic/hell/chapter-1/">Chapter 1</a></li>
+        <li class="wp-manga-chapter"><a href="/comic/hell/chapter-2/">Chapter 2</a></li>
+      </ul>
+    </body></html>`;
+  const ctx = createMockContext(({ url }) => {
+    assert.equal(url, "https://novelcrow.com/comic/hell/");
+    return detailHtml;
+  });
+  const info = await meta.getMeta({
+    link: "https://novelcrow.com/comic/hell/",
+    signal,
+    providerContext: ctx.providerContext,
+  });
+  assert.equal(info.title, "Hell Match");
+  assert.equal(info.image, "https://cdn.novelcrow.com/cover.jpg");
+  assert.equal(info.author, "Jane Doe");
+  assert.equal(info.status, "OnGoing");
+  assert.equal(info.rating, "4.4");
+  assert.equal(info.views, 4200);
+  assert.equal(info.synopsis, "A real synopsis.");
+  assert.deepEqual(info.tags, ["Western", "Anal"]);
+  assert.deepEqual(
+    info.linkList[0].directLinks.map((l) => [l.title, l.chapterNumber, l.link]),
+    [
+      ["Chapter 1", 1, "https://novelcrow.com/comic/hell/chapter-1/"],
+      ["Chapter 2", 2, "https://novelcrow.com/comic/hell/chapter-2/"],
+    ],
+  );
+  assert.equal(info.totalChapters, 2);
+  assertRequests(ctx, signal);
+
+  const ajaxDetail = detailHtml.replace(
+    /<ul class="listing-chapters_wrap">[\s\S]*?<\/ul>/,
+    '<div id="manga-chapters-holder" data-id="77"></div>',
+  );
+  const ajaxHtml =
+    '<ul><li class="wp-manga-chapter"><a href="/comic/hell/chapter-2/">Chapter 2</a></li><li class="wp-manga-chapter"><a href="/comic/hell/chapter-1/">Chapter 1</a></li></ul>';
+  const ajaxCtx = createMockContext(({ method, url, data }) => {
+    if (method === "post") {
+      assert.equal(url, "https://novelcrow.com/wp-admin/admin-ajax.php");
+      assert.equal(data, "action=manga_get_chapters&manga=77");
+      return ajaxHtml;
+    }
+    return ajaxDetail;
+  });
+  const ajaxInfo = await meta.getMeta({
+    link: "https://novelcrow.com/comic/hell/",
+    signal,
+    providerContext: ajaxCtx.providerContext,
+  });
+  assert.deepEqual(
+    ajaxInfo.linkList[0].directLinks.map((l) => l.link),
+    [
+      "https://novelcrow.com/comic/hell/chapter-1/",
+      "https://novelcrow.com/comic/hell/chapter-2/",
+    ],
+  );
+  assert.equal(ajaxCtx.calls.length, 2);
+  const postCall = ajaxCtx.calls[1];
+  assert.equal(postCall.method, "post");
+  assert.equal(postCall.config.signal, signal);
+  assert.ok(postCall.config.timeout > 0);
+  assert.equal(postCall.config.headers.Referer, "https://novelcrow.com/comic/hell/");
+  assertRequests(ajaxCtx, signal);
+
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://novelcrow.com/comic/empty/",
+        providerContext: createMockContext(() => "<html><body><div>nothing</div></body></html>")
+          .providerContext,
+      }),
+    /did not contain a title/i,
+  );
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://novelcrow.com/comic/hell/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /NovelCrow getMeta failed/i,
+  );
+  const controller = new AbortController();
+  controller.abort();
+  const abortMetaCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://novelcrow.com/comic/hell/",
+        signal: controller.signal,
+        providerContext: abortMetaCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortMetaCtx.calls.length, 0);
+
+  const readerHtml = `
+    <div class="reading-content">
+      <img class="wp-manga-chapter-img" data-src="https://cdn.novelcrow.com/pages/1.jpg">
+      <img data-src="https://cdn.novelcrow.com/pages/2.webp">
+      <img src="data:image/gif;base64,AA">
+      <img data-src="https://cdn.novelcrow.com/pages/1.jpg">
+      <img src="https://cdn.novelcrow.com/logo.png">
+    </div>`;
+  const streamCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://novelcrow.com/comic/hell/chapter-1/");
+    return readerHtml;
+  });
+  const pages = await stream.getStream({
+    link: "https://novelcrow.com/comic/hell/chapter-1/",
+    signal,
+    providerContext: streamCtx.providerContext,
+  });
+  assert.deepEqual(
+    pages.map((p) => p.imageUrl),
+    ["https://cdn.novelcrow.com/pages/1.jpg", "https://cdn.novelcrow.com/pages/2.webp"],
+  );
+  assert.equal(pages[0].headers.Referer, "https://novelcrow.com/");
+  assertRequests(streamCtx, signal);
+
+  const seriesHtml = `
+    <div class="post-title"><h1>Hell Match</h1></div>
+    <ul class="listing-chapters_wrap">
+      <li class="wp-manga-chapter"><a href="/comic/hell/chapter-3/">Chapter 3</a></li>
+      <li class="wp-manga-chapter"><a href="/comic/hell/chapter-1/">Chapter 1</a></li>
+      <li class="wp-manga-chapter"><a href="/comic/hell/chapter-2/">Chapter 2</a></li>
+    </ul>`;
+  const fallbackCtx = createMockContext(({ url }) => {
+    if (url === "https://novelcrow.com/comic/hell/") return seriesHtml;
+    assert.equal(url, "https://novelcrow.com/comic/hell/chapter-1/");
+    return readerHtml;
+  });
+  const fallbackPages = await stream.getStream({
+    link: "https://novelcrow.com/comic/hell/",
+    signal,
+    providerContext: fallbackCtx.providerContext,
+  });
+  assert.equal(fallbackPages.length, 2);
+  assert.equal(fallbackCtx.calls.length, 2);
+  assertRequests(fallbackCtx, signal);
+
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://novelcrow.com/comic/hell/",
+        providerContext: createMockContext(
+          () => '<div class="post-title"><h1>Empty</h1></div>',
+        ).providerContext,
+      }),
+    /No reader pages found/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://novelcrow.com/comic/hell/chapter-1/",
+        signal: controller.signal,
+        providerContext: abortMetaCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortMetaCtx.calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// IMHentai
+// ---------------------------------------------------------------------------
+
+test("IMHentai lists, paginates categories/search and parses gallery thumbs", async () => {
+  const posts = load("imhentai", "posts");
+  const signal = new AbortController().signal;
+  const html = `
+    <div class="thumb">
+      <div class="inner_thumb"><a href="/gallery/101/"><img data-src="https://m11.imhentai.xxx/034/hash1/thumb.jpg"></a></div>
+      <div class="gallery_title"><a href="/gallery/101/">Gallery One</a></div>
+    </div>
+    <div class="thumb">
+      <div class="inner_thumb"><a href="https://imhentai.xxx/gallery/102/"><img src="https://m11.imhentai.xxx/034/hash2/thumb.jpg"></a></div>
+      <div class="caption"><a href="https://imhentai.xxx/gallery/102/">Gallery Two</a></div>
+    </div>
+    <div class="thumb">
+      <div class="inner_thumb"><a href="/gallery/101/"><img src="https://m11.imhentai.xxx/dup.jpg"></a></div>
+      <div class="gallery_title"><a href="/gallery/101/">Duplicate</a></div>
+    </div>
+    <div class="thumb"><div class="inner_thumb"><a href="/gallery/103/"><img src="https://m11.imhentai.xxx/alt.jpg" alt="Alt Title"></a></div></div>
+    <div class="thumb"><div class="inner_thumb"><a href="/gallery/104/">No title</a></div></div>`;
+  const rootCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://imhentai.xxx/home/?page=2");
+    return html;
+  });
+  const home = await posts.getPosts({
+    filter: "/",
+    page: 2,
+    signal,
+    providerContext: rootCtx.providerContext,
+  });
+  assert.equal(home.length, 3);
+  assert.deepEqual(
+    home.map((p) => p.link),
+    [
+      "https://imhentai.xxx/gallery/101/",
+      "https://imhentai.xxx/gallery/102/",
+      "https://imhentai.xxx/gallery/103/",
+    ],
+  );
+  assert.equal(home[0].title, "Gallery One");
+  assert.equal(home[0].image, "https://m11.imhentai.xxx/034/hash1/thumb.jpg");
+  assert.equal(home[1].title, "Gallery Two");
+  assert.equal(home[2].title, "Alt Title");
+  assertRequests(rootCtx, signal);
+
+  const catCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://imhentai.xxx/category/western/?page=3");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "/category/western/",
+        page: 3,
+        providerContext: catCtx.providerContext,
+      })
+    ).length,
+    3,
+  );
+
+  const searchCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://imhentai.xxx/search/?q=dragon%20ball&page=2");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getSearchPosts({
+        searchQuery: "dragon ball",
+        page: 2,
+        signal,
+        providerContext: searchCtx.providerContext,
+      })
+    ).length,
+    3,
+  );
+  assertRequests(searchCtx, signal);
+
+  const noQueryCtx = createMockContext(() => {
+    throw new Error("empty search must not fetch");
+  });
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: "  ",
+      page: 1,
+      providerContext: noQueryCtx.providerContext,
+    }),
+    [],
+  );
+  assert.equal(noQueryCtx.calls.length, 0);
+
+  const errCtx = createMockContext(() => {
+    throw httpError(404, "gone");
+  });
+  await expectReject(
+    () => posts.getPosts({ filter: "/", page: 1, providerContext: errCtx.providerContext }),
+    /IMHentai getPosts failed/i,
+  );
+  await expectReject(
+    () =>
+      posts.getSearchPosts({
+        searchQuery: "x",
+        page: 1,
+        providerContext: errCtx.providerContext,
+      }),
+    /IMHentai getSearchPosts failed/i,
+  );
+
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      posts.getPosts({
+        filter: "/",
+        page: 1,
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+test("IMHentai meta parses pages/tags/author and stream builds typed g_th pages with viewer fallback", async () => {
+  const meta = load("imhentai", "meta");
+  const stream = load("imhentai", "stream");
+  const signal = new AbortController().signal;
+  const detailHtml = `
+    <html><head><meta name="description" content="A real gallery description."></head><body>
+      <div class="left_cover"><img data-src="https://m11.imhentai.xxx/034/hash/cover.jpg"></div>
+      <div class="right_details">
+        <h1>Gallery Title</h1>
+        <div>Pages: 32</div>
+        <div><a href="/artist/jane/">Jane Doe</a></div>
+        <a href="/tag/western/" class="tag"><span class="split_tag">Tag</span> Western</a>
+        <a href="/tag/anal/"><span class="badge">Tag</span> Anal</a>
+      </div>
+    </body></html>`;
+  const metaCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://imhentai.xxx/gallery/1806468/");
+    return detailHtml;
+  });
+  const info = await meta.getMeta({
+    link: "https://imhentai.xxx/gallery/1806468/",
+    signal,
+    providerContext: metaCtx.providerContext,
+  });
+  assert.equal(info.title, "Gallery Title");
+  assert.equal(info.image, "https://m11.imhentai.xxx/034/hash/cover.jpg");
+  assert.equal(info.author, "Jane Doe");
+  assert.equal(info.pages, 32);
+  assert.equal(info.synopsis, "A real gallery description.");
+  assert.equal(info.linkList[0].directLinks[0].link, "https://imhentai.xxx/gallery/1806468/");
+  assert.ok(info.tags.includes("Western"));
+  assert.ok(info.tags.includes("Anal"));
+  assert.ok(!info.tags.some((tag) => /split_tag|badge/i.test(tag)));
+  assertRequests(metaCtx, signal);
+
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://imhentai.xxx/gallery/1806468/",
+        providerContext: createMockContext(() => "<html><body><div>no title</div></body></html>")
+          .providerContext,
+      }),
+    /did not contain a title/i,
+  );
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://imhentai.xxx/gallery/1806468/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /IMHentai getMeta failed/i,
+  );
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://imhentai.xxx/gallery/1806468/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+
+  const galleryHtml = `
+    <div class="left_cover"><img data-src="https://m11.imhentai.xxx/034/hash/cover.jpg"></div>
+    <script>var g_th = $.parseJSON('{"1":"j","2":"w","10":"p","3":"g,123"}');</script>`;
+  const galleryCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://imhentai.xxx/gallery/1806468/");
+    return galleryHtml;
+  });
+  const pages = await stream.getStream({
+    link: "https://imhentai.xxx/gallery/1806468/",
+    signal,
+    providerContext: galleryCtx.providerContext,
+  });
+  assert.deepEqual(
+    pages.map((p) => p.imageUrl),
+    [
+      "https://m11.imhentai.xxx/034/hash/1.jpg",
+      "https://m11.imhentai.xxx/034/hash/2.webp",
+      "https://m11.imhentai.xxx/034/hash/3.gif",
+      "https://m11.imhentai.xxx/034/hash/10.png",
+    ],
+  );
+  assertRequests(galleryCtx, signal);
+
+  const viewerHtml = `
+    <img id="gimg" src="https://m11.imhentai.xxx/034/hash/1.jpg">
+    <script>var g_th = $.parseJSON('{"1":"j","2":"w"}');</script>`;
+  const fallbackCtx = createMockContext(({ url }) => {
+    if (url === "https://imhentai.xxx/gallery/1806468/") {
+      return '<div class="left_cover"><img data-src="https://m11.imhentai.xxx/034/hash/cover.jpg"></div>';
+    }
+    assert.equal(url, "https://imhentai.xxx/view/1806468/1/");
+    return viewerHtml;
+  });
+  const fallbackPages = await stream.getStream({
+    link: "https://imhentai.xxx/gallery/1806468/",
+    providerContext: fallbackCtx.providerContext,
+  });
+  assert.deepEqual(
+    fallbackPages.map((p) => p.imageUrl),
+    ["https://m11.imhentai.xxx/034/hash/1.jpg", "https://m11.imhentai.xxx/034/hash/2.webp"],
+  );
+  assert.equal(fallbackCtx.calls.length, 2);
+  assert.equal(fallbackCtx.calls[1].url, "https://imhentai.xxx/view/1806468/1/");
+
+  const viewCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://imhentai.xxx/view/1806468/1/");
+    return viewerHtml;
+  });
+  const viewerPages = await stream.getStream({
+    link: "https://imhentai.xxx/view/1806468/1/",
+    providerContext: viewCtx.providerContext,
+  });
+  assert.equal(viewerPages.length, 2);
+  assert.equal(viewCtx.calls.length, 1);
+
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://imhentai.xxx/gallery/1806468/",
+        providerContext: createMockContext(({ url }) => {
+          if (url === "https://imhentai.xxx/gallery/1806468/") {
+            return '<div class="left_cover"><img data-src="https://m11.imhentai.xxx/034/hash/cover.jpg"></div>';
+          }
+          assert.equal(url, "https://imhentai.xxx/view/1806468/1/");
+          return "<html><body>no viewer images</body></html>";
+        }).providerContext,
+      }),
+    /No reader pages found/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://imhentai.xxx/gallery/1806468/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /IMHentai getStream failed/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://imhentai.xxx/gallery/1806468/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Erofus
+// ---------------------------------------------------------------------------
+
+test("Erofus lists directory cards, paginates sorted/search filters and parses cards", async () => {
+  const posts = load("erofus", "posts");
+  const signal = new AbortController().signal;
+  const html = `
+    <a class="a-click" href="/comics/various-authors/author-a">
+      <div class="thumbnail"><img data-src="https://www.erofus.com/thumb/1/one.jpeg"></div>
+      <div class="thumbnail-title">Author A</div>
+    </a>
+    <a class="a-click" href="https://www.erofus.com/comics/various-authors/author-b" title="Author B">
+      <div class="thumbnail"><img src="https://www.erofus.com/thumb/2/two.jpeg" alt="Ignored"></div>
+    </a>
+    <a class="a-click" href="/comics/various-authors/author-a"><div class="thumbnail-title">Duplicate</div></a>
+    <a class="a-click" href="/comics/various-authors/no-title"><div class="thumbnail"><img src="https://www.erofus.com/thumb/3/three.jpeg"></div></a>
+    <a href="/comics/not-click/">Skip</a>`;
+  const rootCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://www.erofus.com/?page=2");
+    return html;
+  });
+  const result = await posts.getPosts({
+    filter: "/",
+    page: 2,
+    signal,
+    providerContext: rootCtx.providerContext,
+  });
+  assert.equal(result.length, 2);
+  assert.equal(result[0].title, "Author A");
+  assert.equal(result[0].link, "https://www.erofus.com/comics/various-authors/author-a");
+  assert.equal(result[0].image, "https://www.erofus.com/thumb/1/one.jpeg");
+  assert.equal(result[1].title, "Author B");
+  assert.equal(result[1].link, "https://www.erofus.com/comics/various-authors/author-b");
+  assert.equal(result[1].image, "https://www.erofus.com/thumb/2/two.jpeg");
+  assertRequests(rootCtx, signal);
+
+  const filterCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://www.erofus.com/?search=milf&page=2");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "search:milf",
+        page: 2,
+        providerContext: filterCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const searchCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://www.erofus.com/?search=3d%20comics&page=2");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getSearchPosts({
+        searchQuery: "3d comics",
+        page: 2,
+        signal,
+        providerContext: searchCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+  assertRequests(searchCtx, signal);
+
+  const noQueryCtx = createMockContext(() => {
+    throw new Error("empty search must not fetch");
+  });
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: "  ",
+      page: 1,
+      providerContext: noQueryCtx.providerContext,
+    }),
+    [],
+  );
+  assert.equal(noQueryCtx.calls.length, 0);
+
+  const errCtx = createMockContext(() => {
+    throw httpError(404, "missing");
+  });
+  await expectReject(
+    () => posts.getPosts({ filter: "/", page: 1, providerContext: errCtx.providerContext }),
+    /Erofus getPosts failed/i,
+  );
+  await expectReject(
+    () =>
+      posts.getSearchPosts({
+        searchQuery: "x",
+        page: 1,
+        providerContext: errCtx.providerContext,
+      }),
+    /Erofus getSearchPosts failed/i,
+  );
+
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      posts.getPosts({
+        filter: "/",
+        page: 1,
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+test("Erofus meta follows bounded nested comic directories and rejects unresolved directories", async () => {
+  const meta = load("erofus", "meta");
+  const signal = new AbortController().signal;
+  const rootHtml = `
+    <title>Directory</title>
+    <a class="a-click" href="/comics/various-authors"><span>Self</span></a>
+    <a class="a-click" href="/comics/various-authors/author-a"><span>Author A</span></a>`;
+  const authorHtml = `
+    <title>Author Directory</title>
+    <a class="a-click" href="/comics/various-authors/author-a/leaf-comic"><span>Leaf Comic</span></a>
+    <a class="a-click" href="/comics/other-author/x"><span>Unrelated</span></a>`;
+  const leafHtml = `
+    <html><head><title>Leaf Comic | Erofus</title><meta name="description" content="Leaf description"></head><body>
+      <a href="/pic/100/one"><img src="/thumb/61828/one.jpeg"></a>
+      <a href="/pic/100/two"><img src="/thumb/61828/two.jpeg"></a>
+      <img src="/thumb/61828/junk-logo.png">
+    </body></html>`;
+  const ctx = createMockContext(({ url }) => {
+    if (url === "https://www.erofus.com/comics/various-authors") return rootHtml;
+    if (url === "https://www.erofus.com/comics/various-authors/author-a") return authorHtml;
+    if (url === "https://www.erofus.com/comics/various-authors/author-a/leaf-comic") {
+      return leafHtml;
+    }
+    throw new Error(`Unexpected URL ${url}`);
+  });
+  const info = await meta.getMeta({
+    link: "https://www.erofus.com/comics/various-authors",
+    signal,
+    providerContext: ctx.providerContext,
+  });
+  assert.equal(ctx.calls.length, 3);
+  assert.equal(info.title, "Leaf Comic");
+  assert.equal(
+    info.imdbId,
+    "https://www.erofus.com/comics/various-authors/author-a/leaf-comic",
+  );
+  assert.equal(
+    info.linkList[0].directLinks[0].link,
+    "https://www.erofus.com/comics/various-authors/author-a/leaf-comic",
+  );
+  assert.equal(info.pages, 2);
+  assert.equal(info.image, "https://www.erofus.com/thumb/61828/one.jpeg");
+  assert.equal(info.synopsis, "Leaf description");
+  assert.deepEqual(info.tags, ["various authors", "author a", "leaf comic"]);
+  assertRequests(ctx, signal);
+
+  const depthCtx = createMockContext(({ url }) => {
+    const parsed = new URL(url);
+    return `<title>Dir</title><a class="a-click" href="${parsed.pathname}/next"><span>Next</span></a>`;
+  });
+  const thrown = await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://www.erofus.com/comics/root",
+        providerContext: depthCtx.providerContext,
+      }),
+    /is a directory/i,
+  );
+  assert.match(thrown.message, /Erofus getMeta failed/i);
+  assert.equal(depthCtx.calls.length, 6);
+
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://www.erofus.com/comics/nothing",
+        providerContext: createMockContext(() => "<html><body>nothing here</body></html>")
+          .providerContext,
+      }),
+    /is a directory/i,
+  );
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://www.erofus.com/comics/various-authors",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /Erofus getMeta failed/i,
+  );
+
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://www.erofus.com/comics/a",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+test("Erofus stream maps leaf thumbnails to medium full pages, fallbacks and errors", async () => {
+  const stream = load("erofus", "stream");
+  const signal = new AbortController().signal;
+  const leafHtml = `
+    <a href="/pic/100/one"><img src="/thumb/61828/one.jpeg"></a>
+    <a href="/pic/100/two"><img src="/thumb/61828/two.jpeg"></a>
+    <a href="/pic/100/dup"><img src="/thumb/61828/one.jpeg"></a>
+    <a href="/pic/100/logo"><img src="/thumb/61828/logo.png"></a>`;
+  const ctx = createMockContext(({ url }) => {
+    assert.equal(url, "https://www.erofus.com/comics/a/b");
+    return leafHtml;
+  });
+  const pages = await stream.getStream({
+    link: "https://www.erofus.com/comics/a/b",
+    signal,
+    providerContext: ctx.providerContext,
+  });
+  assert.deepEqual(
+    pages.map((p) => p.imageUrl),
+    [
+      "https://www.erofus.com/medium/61828/one.jpeg",
+      "https://www.erofus.com/medium/61828/two.jpeg",
+    ],
+  );
+  assertRequests(ctx, signal);
+
+  const thumbFallback = await stream.getStream({
+    link: "https://www.erofus.com/comics/a/c",
+    providerContext: createMockContext(
+      () =>
+        '<img src="/thumb/1/a.jpeg"><img src="/thumb/1/b.jpeg"><img src="/thumb/1/logo.png">',
+    ).providerContext,
+  });
+  assert.deepEqual(
+    thumbFallback.map((p) => p.imageUrl),
+    ["https://www.erofus.com/medium/1/a.jpeg", "https://www.erofus.com/medium/1/b.jpeg"],
+  );
+
+  const mediumFallback = await stream.getStream({
+    link: "https://www.erofus.com/comics/a/d",
+    providerContext: createMockContext(
+      () => '<img src="/medium/2/c.jpeg"><img src="/medium/2/site-logo.png">',
+    ).providerContext,
+  });
+  assert.deepEqual(
+    mediumFallback.map((p) => p.imageUrl),
+    ["https://www.erofus.com/medium/2/c.jpeg"],
+  );
+
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://www.erofus.com/comics/a/b",
+        providerContext: createMockContext(() => "<div>no images</div>").providerContext,
+      }),
+    /No reader pages found/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://www.erofus.com/comics/a/b",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /Erofus getStream failed/i,
+  );
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://www.erofus.com/comics/a/b",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// SVSComics
+// ---------------------------------------------------------------------------
+
+test("SVSComics lists/paginates, parses movie items and searches", async () => {
+  const posts = load("svscomics", "posts");
+  const signal = new AbortController().signal;
+  const html = `
+    <div class="movie-item">
+      <a class="movie-item__link" href="/mega-milk-drah-navlag-743/">
+        <div class="movie-item__img"><img data-src="https://read.svscomics.com/uploads/posts/2026-02/cover.webp"></div>
+      </a>
+      <h3 class="movie-item__title">Mega Milk</h3>
+      <div class="movie-item__meta">45,423 views</div>
+    </div>
+    <div class="movie-item">
+      <a class="movie-item__link" href="https://read.svscomics.com/second-comic-2/">
+        <div class="movie-item__img"><img src="https://read.svscomics.com/uploads/posts/second.webp" alt="Second Comic"></div>
+      </a>
+      <div class="movie-item__meta">1,200 views</div>
+    </div>
+    <div class="movie-item">
+      <a class="movie-item__link" href="/mega-milk-drah-navlag-743/"><div class="movie-item__title">Dup</div></a>
+    </div>
+    <div class="movie-item"><a href="/no-link-class/">Skipped</a></div>`;
+  const rootCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://read.svscomics.com/page/2/");
+    return html;
+  });
+  const result = await posts.getPosts({
+    filter: "/",
+    page: 2,
+    signal,
+    providerContext: rootCtx.providerContext,
+  });
+  assert.equal(result.length, 2);
+  assert.equal(result[0].title, "Mega Milk");
+  assert.equal(result[0].link, "https://read.svscomics.com/mega-milk-drah-navlag-743/");
+  assert.equal(result[0].image, "https://read.svscomics.com/uploads/posts/2026-02/cover.webp");
+  assert.equal(result[0].views, 45423);
+  assert.equal(result[1].title, "Second Comic");
+  assert.equal(result[1].views, 1200);
+  assertRequests(rootCtx, signal);
+
+  const catCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://read.svscomics.com/cartoon/page/2/");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "/cartoon/",
+        page: 2,
+        providerContext: catCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const searchCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://read.svscomics.com/search/a%20b/page/2/");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getSearchPosts({
+        searchQuery: "a b",
+        page: 2,
+        signal,
+        providerContext: searchCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+  assertRequests(searchCtx, signal);
+
+  const noQueryCtx = createMockContext(() => {
+    throw new Error("empty search must not fetch");
+  });
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: " ",
+      page: 1,
+      providerContext: noQueryCtx.providerContext,
+    }),
+    [],
+  );
+  assert.equal(noQueryCtx.calls.length, 0);
+
+  const errCtx = createMockContext(() => {
+    throw httpError(404, "missing");
+  });
+  await expectReject(
+    () => posts.getPosts({ filter: "/", page: 1, providerContext: errCtx.providerContext }),
+    /SVSComics getPosts failed/i,
+  );
+  await expectReject(
+    () =>
+      posts.getSearchPosts({
+        searchQuery: "x",
+        page: 1,
+        providerContext: errCtx.providerContext,
+      }),
+    /SVSComics getSearchPosts failed/i,
+  );
+
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      posts.getPosts({
+        filter: "/",
+        page: 1,
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+test("SVSComics meta extracts details and scoped chapters; stream collects gallery images", async () => {
+  const meta = load("svscomics", "meta");
+  const stream = load("svscomics", "stream");
+  const signal = new AbortController().signal;
+  const detailHtml = `
+    <html><head><meta name="description" content="Meta description fallback"></head><body>
+      <h1 class="inner-page__title">Eric's Dream</h1>
+      <div class="inner-page__img"><img data-src="https://read.svscomics.com/uploads/posts/cover.webp"></div>
+      <div class="inner-page__main">
+        Description: A real synopsis. Read Online
+        Artist: corruption3dx Tags: dildo, lesbian Category: 3D
+        <a href="https://read.svscomics.com/tags/dildo/">dildo</a>
+        <a href="/tags/lesbian/">lesbian</a>
+        <span>12,345 views</span>
+        Chapters
+        <a href="/erics-dream-1273/chapter-2/">Chapter 2 - Bimbo</a>
+        <a href="/erics-dream-1273/chapter-1/">Chapter 1 - Katie</a>
+        <a href="/erics-dream-1273/chapter-2/">Chapter 2 - duplicate</a>
+        <a href="/other-comic-999/chapter-9/">Other comic</a>
+        <a href="/erics-dream-1273/chapter-2/">+22 more</a>
+      </div>
+    </body></html>`;
+  const metaCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://read.svscomics.com/erics-dream-1273/");
+    return detailHtml;
+  });
+  const info = await meta.getMeta({
+    link: "https://read.svscomics.com/erics-dream-1273/",
+    signal,
+    providerContext: metaCtx.providerContext,
+  });
+  assert.equal(info.title, "Eric's Dream");
+  assert.equal(info.image, "https://read.svscomics.com/uploads/posts/cover.webp");
+  assert.equal(info.author, "corruption3dx");
+  assert.equal(info.views, 12345);
+  assert.equal(info.synopsis, "A real synopsis.");
+  assert.deepEqual(info.tags, ["dildo", "lesbian"]);
+  assert.deepEqual(
+    info.linkList[0].directLinks.map((l) => [l.title, l.chapterNumber, l.link]),
+    [
+      [
+        "Chapter 1 - Katie",
+        1,
+        "https://read.svscomics.com/erics-dream-1273/chapter-1/",
+      ],
+      [
+        "Chapter 2 - Bimbo",
+        2,
+        "https://read.svscomics.com/erics-dream-1273/chapter-2/",
+      ],
+    ],
+  );
+  assertRequests(metaCtx, signal);
+
+  const singleHtml = `
+    <h1 class="inner-page__title">Single Comic</h1>
+    <div class="inner-page__img"><img src="https://read.svscomics.com/uploads/posts/single.webp"></div>
+    <div class="inner-page__main"><meta name="description" content="Ignored"></div>`;
+  const singleCtx = createMockContext(() => singleHtml);
+  const single = await meta.getMeta({
+    link: "https://read.svscomics.com/single-1/",
+    providerContext: singleCtx.providerContext,
+  });
+  assert.deepEqual(
+    single.linkList[0].directLinks.map((l) => [l.link, l.chapterNumber]),
+    [["https://read.svscomics.com/single-1/", 1]],
+  );
+
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://read.svscomics.com/x/",
+        providerContext: createMockContext(() => "<html><body><div>none</div></body></html>")
+          .providerContext,
+      }),
+    /did not contain a title/i,
+  );
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://read.svscomics.com/x/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /SVSComics getMeta failed/i,
+  );
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://read.svscomics.com/x/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+
+  const chapterHtml = `
+    <div class="inner-page__text">
+      <a href="https://read.svscomics.com/uploads/posts/2026-12/1.webp"><img src="https://read.svscomics.com/uploads/posts/thumbs/1.webp"></a>
+      <a href="/x/thumbs/ignored.jpg"><img data-full="https://read.svscomics.com/uploads/posts/2026-12/2.webp"></a>
+      <a href="https://read.svscomics.com/uploads/posts/2026-12/1.webp"><img src="https://read.svscomics.com/uploads/posts/thumbs/1.webp"></a>
+      <a href="/not-an-image/page"><img data-src="https://read.svscomics.com/uploads/posts/2026-12/3.webp"></a>
+      <a href="https://read.svscomics.com/static/logo.png"><span>logo</span></a>
+      <a href="data:image/gif;base64,AA"><span>data</span></a>
+    </div>`;
+  const streamCtx = createMockContext(({ url }) => {
+    assert.equal(
+      url,
+      "https://read.svscomics.com/erics-dream-1273/chapter-2/",
+    );
+    return chapterHtml;
+  });
+  const pages = await stream.getStream({
+    link: "https://read.svscomics.com/erics-dream-1273/chapter-2/",
+    signal,
+    providerContext: streamCtx.providerContext,
+  });
+  assert.deepEqual(
+    pages.map((p) => p.imageUrl),
+    [
+      "https://read.svscomics.com/uploads/posts/2026-12/1.webp",
+      "https://read.svscomics.com/uploads/posts/2026-12/2.webp",
+      "https://read.svscomics.com/uploads/posts/2026-12/3.webp",
+    ],
+  );
+  assertRequests(streamCtx, signal);
+
+  const fallbackHtml = `<div class="inner-page__text">
+    <img data-full="https://read.svscomics.com/uploads/posts/5.webp">
+    <img data-src="https://read.svscomics.com/uploads/posts/thumbs/6.webp">
+    <img src="https://read.svscomics.com/uploads/posts/6.webp">
+  </div>`;
+  const fallbackPages = await stream.getStream({
+    link: "https://read.svscomics.com/x/chapter-1/",
+    providerContext: createMockContext(() => fallbackHtml).providerContext,
+  });
+  assert.deepEqual(
+    fallbackPages.map((p) => p.imageUrl),
+    [
+      "https://read.svscomics.com/uploads/posts/5.webp",
+      "https://read.svscomics.com/uploads/posts/6.webp",
+    ],
+  );
+
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://read.svscomics.com/x/chapter-1/",
+        providerContext: createMockContext(() => '<div class="inner-page__text"></div>')
+          .providerContext,
+      }),
+    /No reader pages found/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://read.svscomics.com/x/chapter-1/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /SVSComics getStream failed/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://read.svscomics.com/x/chapter-1/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// MyHentaiComics
+// ---------------------------------------------------------------------------
+
+test("MyHentaiComics lists/paginates/search and parses cards with query images", async () => {
+  const posts = load("myhentaicomics", "posts");
+  const signal = new AbortController().signal;
+  const html = `
+    <div class="comic-inner">
+      <a href="/gallery/thumbnails/65281">
+        <div class="comic-thumb"><img src="https://cdn.myhentaicomics.com/mhc/images/One/thumbnail/001.jpg?23"><div class="number-of-pages">12 pages</div></div>
+        <div class="comic-info"><h2 class="comic-name">Comic One</h2></div>
+      </a>
+    </div>
+    <div class="comic-inner">
+      <a href="https://myhentaicomics.com/gallery/thumbnails/65282">
+        <div class="comic-thumb"><img src="https://cdn.myhentaicomics.com/mhc/images/Two/thumbnail/001.jpg?23"></div>
+        <div class="comic-info"><h2 class="comic-name">Comic Two</h2></div>
+      </a>
+    </div>
+    <a href="/gallery/thumbnails/65281"><div class="comic-thumb"><img src="https://cdn.myhentaicomics.com/dup.jpg?23"></div><h2 class="comic-name">Dup</h2></a>
+    <a href="/gallery/thumbnails/65283"><div class="comic-thumb"><img src="https://cdn.myhentaicomics.com/no-title.jpg?23"></div></a>
+    <a href="/gallery/category/14">Category link</a>`;
+  const listCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://myhentaicomics.com/gallery/category/14/2");
+    return html;
+  });
+  const result = await posts.getPosts({
+    filter: "/gallery/category/14",
+    page: 2,
+    signal,
+    providerContext: listCtx.providerContext,
+  });
+  assert.equal(result.length, 2);
+  assert.equal(result[0].title, "Comic One");
+  assert.equal(result[0].link, "https://myhentaicomics.com/gallery/thumbnails/65281");
+  assert.equal(
+    result[0].image,
+    "https://cdn.myhentaicomics.com/mhc/images/One/thumbnail/001.jpg?23",
+  );
+  assert.equal(result[1].title, "Comic Two");
+  assert.equal(result[1].link, "https://myhentaicomics.com/gallery/thumbnails/65282");
+  assertRequests(listCtx, signal);
+
+  const rootCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://myhentaicomics.com/gallery");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "/",
+        page: 1,
+        providerContext: rootCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const searchCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://myhentaicomics.com/search/2?query=family%20guy");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getSearchPosts({
+        searchQuery: "family guy",
+        page: 2,
+        signal,
+        providerContext: searchCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+  assertRequests(searchCtx, signal);
+
+  const noQueryCtx = createMockContext(() => {
+    throw new Error("empty search must not fetch");
+  });
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: "",
+      page: 1,
+      providerContext: noQueryCtx.providerContext,
+    }),
+    [],
+  );
+  assert.equal(noQueryCtx.calls.length, 0);
+
+  const errCtx = createMockContext(() => {
+    throw httpError(404, "missing");
+  });
+  await expectReject(
+    () => posts.getPosts({ filter: "/gallery", page: 1, providerContext: errCtx.providerContext }),
+    /MyHentaiComics getPosts failed/i,
+  );
+  await expectReject(
+    () =>
+      posts.getSearchPosts({
+        searchQuery: "x",
+        page: 1,
+        providerContext: errCtx.providerContext,
+      }),
+    /MyHentaiComics getSearchPosts failed/i,
+  );
+
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      posts.getPosts({
+        filter: "/gallery",
+        page: 1,
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+test("MyHentaiComics meta converts covers and stream builds padded original pages with viewer fallback", async () => {
+  const meta = load("myhentaicomics", "meta");
+  const stream = load("myhentaicomics", "stream");
+  const signal = new AbortController().signal;
+  const detailHtml = `
+    <html><head><meta name="description" content="A real MHC description."></head><body>
+      <div class="comic-cover"><img src="https://cdn.myhentaicomics.com/mhc/images/Test Title/thumbnail/001.jpg?23"></div>
+      <div class="comic-description">
+        <h1>Test Title</h1>
+        <div>Categories: <a href="/gallery/category/14">Furry</a> <a href="/gallery/category/19">Futanari</a></div>
+        <div>Artists: <a href="/gallery/artist/9402">Finkitu</a> <a href="/gallery/artist/9403">LordFink</a></div>
+        <div>Groups: <a href="/gallery/group/2">Western</a></div>
+        <div>Pages: 12</div>
+      </div>
+    </body></html>`;
+  const metaCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://myhentaicomics.com/gallery/thumbnails/65281");
+    return detailHtml;
+  });
+  const info = await meta.getMeta({
+    link: "https://myhentaicomics.com/gallery/thumbnails/65281",
+    signal,
+    providerContext: metaCtx.providerContext,
+  });
+  assert.equal(info.title, "Test Title");
+  assert.equal(
+    info.image,
+    "https://cdn.myhentaicomics.com/mhc/images/Test Title/original/001.jpg?23",
+  );
+  assert.equal(info.pages, 12);
+  assert.equal(info.author, "Finkitu, LordFink");
+  assert.deepEqual(info.tags, ["Furry", "Futanari", "Western"]);
+  assert.equal(info.synopsis, "A real MHC description.");
+  assertRequests(metaCtx, signal);
+
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://myhentaicomics.com/gallery/thumbnails/65281",
+        providerContext: createMockContext(() => "<html><body><div>no title</div></body></html>")
+          .providerContext,
+      }),
+    /did not contain a title/i,
+  );
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://myhentaicomics.com/gallery/thumbnails/65281",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /MyHentaiComics getMeta failed/i,
+  );
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://myhentaicomics.com/gallery/thumbnails/65281",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+
+  const streamCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://myhentaicomics.com/gallery/thumbnails/65281");
+    return detailHtml;
+  });
+  const pages = await stream.getStream({
+    link: "https://myhentaicomics.com/gallery/thumbnails/65281",
+    signal,
+    providerContext: streamCtx.providerContext,
+  });
+  assert.equal(pages.length, 12);
+  assert.equal(
+    pages[0].imageUrl,
+    "https://cdn.myhentaicomics.com/mhc/images/Test Title/original/001.jpg?23",
+  );
+  assert.equal(
+    pages[11].imageUrl,
+    "https://cdn.myhentaicomics.com/mhc/images/Test Title/original/012.jpg?23",
+  );
+  assert.equal(streamCtx.calls.length, 1);
+  assertRequests(streamCtx, signal);
+
+  const showCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://myhentaicomics.com/gallery/thumbnails/65281");
+    return detailHtml;
+  });
+  const showPages = await stream.getStream({
+    link: "https://myhentaicomics.com/gallery/show/65281/1",
+    providerContext: showCtx.providerContext,
+  });
+  assert.equal(showPages.length, 12);
+  assert.equal(showCtx.calls[0].url, "https://myhentaicomics.com/gallery/thumbnails/65281");
+
+  const viewerDetail = `
+    <div class="comic-cover"><img src="https://cdn.myhentaicomics.com/odd/cover.jpg"></div>
+    <div class="comic-description">Pages: 3</div>`;
+  const viewerHtml = `
+    <img src="https://cdn.myhentaicomics.com/mhc/images/logomhc/thumbnail/001.jpg">
+    <img src="https://cdn.myhentaicomics.com/mhc/images/Fallback/original/001.jpg?23">`;
+  const viewerCtx = createMockContext(({ url }) => {
+    if (url === "https://myhentaicomics.com/gallery/thumbnails/777") return viewerDetail;
+    assert.equal(url, "https://myhentaicomics.com/gallery/show/777/1");
+    return viewerHtml;
+  });
+  const viewerPages = await stream.getStream({
+    link: "https://myhentaicomics.com/gallery/thumbnails/777",
+    providerContext: viewerCtx.providerContext,
+  });
+  assert.equal(viewerPages.length, 3);
+  assert.equal(
+    viewerPages[0].imageUrl,
+    "https://cdn.myhentaicomics.com/mhc/images/Fallback/original/001.jpg?23",
+  );
+  assert.equal(
+    viewerPages[2].imageUrl,
+    "https://cdn.myhentaicomics.com/mhc/images/Fallback/original/003.jpg?23",
+  );
+  assert.equal(viewerCtx.calls.length, 2);
+  assert.equal(viewerCtx.calls[1].url, "https://myhentaicomics.com/gallery/show/777/1");
+
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://myhentaicomics.com/gallery/other/777",
+        providerContext: createMockContext(() => detailHtml).providerContext,
+      }),
+    /Invalid MyHentaiComics gallery link/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://myhentaicomics.com/gallery/thumbnails/777",
+        providerContext: createMockContext(
+          () => '<div class="comic-description">No page count</div>',
+        ).providerContext,
+      }),
+    /did not list a page count/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://myhentaicomics.com/gallery/thumbnails/777",
+        providerContext: createMockContext(({ url }) => {
+          if (url === "https://myhentaicomics.com/gallery/thumbnails/777") return viewerDetail;
+          assert.equal(url, "https://myhentaicomics.com/gallery/show/777/1");
+          return "<html><body>no images</body></html>";
+        }).providerContext,
+      }),
+    /No reader pages found/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://myhentaicomics.com/gallery/thumbnails/65281",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /MyHentaiComics getStream failed/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://myhentaicomics.com/gallery/thumbnails/65281",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// MyComicsXXX
+// ---------------------------------------------------------------------------
+
+test("MyComicsXXX lists/paginates/search and parses card boxes", async () => {
+  const posts = load("mycomicsxxx", "posts");
+  const signal = new AbortController().signal;
+  const html = `
+    <ul class="cards">
+      <li class="card-box">
+        <a class="card-category" href="https://mycomicsxxx.com/category/slug/">Slug</a>
+        <a href="https://mycomicsxxx.com/comic-one/" title="Comic One"><img class="card-thumbnail" src="https://mycomicsxxx.com/wp-content/uploads/one.jpg"><p class="card-title">Comic One Text</p></a>
+      </li>
+      <li class="card-box">
+        <a class="card-category" href="/category/other/">Other</a>
+        <a href="/comic-two/"><img class="card-thumbnail" src="https://mycomicsxxx.com/wp-content/uploads/two.jpg"><p class="card-title">Comic Two</p></a>
+      </li>
+      <li class="card-box">
+        <a class="card-category" href="/category/dup/">Dup</a>
+        <a href="/comic-one/" title="Dup"><img src="https://mycomicsxxx.com/wp-content/uploads/dup.jpg"><p class="card-title">Dup</p></a>
+      </li>
+      <li class="card-box"><a class="card-category" href="/category/no/">No comic</a></li>
+    </ul>`;
+  const rootCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://mycomicsxxx.com/page/2/");
+    return html;
+  });
+  const result = await posts.getPosts({
+    filter: "/",
+    page: 2,
+    signal,
+    providerContext: rootCtx.providerContext,
+  });
+  assert.equal(result.length, 2);
+  assert.equal(result[0].title, "Comic One");
+  assert.equal(result[0].link, "https://mycomicsxxx.com/comic-one/");
+  assert.equal(result[0].image, "https://mycomicsxxx.com/wp-content/uploads/one.jpg");
+  assert.equal(result[1].title, "Comic Two");
+  assert.equal(result[1].link, "https://mycomicsxxx.com/comic-two/");
+  assertRequests(rootCtx, signal);
+
+  const catCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://mycomicsxxx.com/category/slug/page/2/");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "/category/slug/",
+        page: 2,
+        providerContext: catCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const queryFilterCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://mycomicsxxx.com/page/2/?s=test");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "/?s=test",
+        page: 2,
+        providerContext: queryFilterCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const searchCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://mycomicsxxx.com/page/2/?s=big%20breast");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getSearchPosts({
+        searchQuery: "big breast",
+        page: 2,
+        signal,
+        providerContext: searchCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+  assertRequests(searchCtx, signal);
+
+  const noQueryCtx = createMockContext(() => {
+    throw new Error("empty search must not fetch");
+  });
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: "  ",
+      page: 1,
+      providerContext: noQueryCtx.providerContext,
+    }),
+    [],
+  );
+  assert.equal(noQueryCtx.calls.length, 0);
+
+  const errCtx = createMockContext(() => {
+    throw httpError(404, "missing");
+  });
+  await expectReject(
+    () => posts.getPosts({ filter: "/", page: 1, providerContext: errCtx.providerContext }),
+    /MyComicsXXX getPosts failed/i,
+  );
+  await expectReject(
+    () =>
+      posts.getSearchPosts({
+        searchQuery: "x",
+        page: 1,
+        providerContext: errCtx.providerContext,
+      }),
+    /MyComicsXXX getSearchPosts failed/i,
+  );
+
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      posts.getPosts({
+        filter: "/",
+        page: 1,
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+test("MyComicsXXX meta/stream extract gallery links, tags, fallback uploads and errors", async () => {
+  const meta = load("mycomicsxxx", "meta");
+  const stream = load("mycomicsxxx", "stream");
+  const signal = new AbortController().signal;
+  const detailHtml = `
+    <html><head><meta name="description" content="MyComicsXXX description"></head><body>
+      <h1 class="content">Comic Title</h1>
+      <ul class="gallery-comics">
+        <li><a href="https://mycomicsxxx.com/wp-content/uploads/p1.jpg"><img src="https://mycomicsxxx.com/wp-content/uploads/p1-300x203.jpg"></a></li>
+        <li><a href="https://mycomicsxxx.com/wp-content/uploads/p2.jpg"><img src="https://mycomicsxxx.com/wp-content/uploads/p2-300x203.jpg"></a></li>
+        <li><a href="https://mycomicsxxx.com/wp-content/uploads/p3.jpg"><img src="https://mycomicsxxx.com/wp-content/uploads/p3-300x203.jpg"></a></li>
+      </ul>
+      <div class="terms">
+        <a href="/category/slug/" rel="category">Slug</a>
+        <a href="/tag/3d/" rel="tag">3D</a>
+        <a href="/tag/elf/" rel="tag">Elf</a>
+      </div>
+    </body></html>`;
+  const metaCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://mycomicsxxx.com/eliana-the-elf-3-sedes-ds/");
+    return detailHtml;
+  });
+  const info = await meta.getMeta({
+    link: "https://mycomicsxxx.com/eliana-the-elf-3-sedes-ds/",
+    signal,
+    providerContext: metaCtx.providerContext,
+  });
+  assert.equal(info.title, "Comic Title");
+  assert.equal(info.image, "https://mycomicsxxx.com/wp-content/uploads/p1.jpg");
+  assert.equal(info.pages, 3);
+  assert.equal(info.author, "Slug");
+  assert.deepEqual(info.tags, ["Slug", "3D", "Elf"]);
+  assert.equal(info.synopsis, "MyComicsXXX description");
+  assert.equal(
+    info.linkList[0].directLinks[0].link,
+    "https://mycomicsxxx.com/eliana-the-elf-3-sedes-ds/",
+  );
+  assertRequests(metaCtx, signal);
+
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://mycomicsxxx.com/x/",
+        providerContext: createMockContext(
+          () => '<html><body><div class="terms">none</div></body></html>',
+        ).providerContext,
+      }),
+    /did not contain a title/i,
+  );
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://mycomicsxxx.com/x/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /MyComicsXXX getMeta failed/i,
+  );
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://mycomicsxxx.com/x/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+
+  const streamHtml = `
+    <ul class="gallery-comics">
+      <li><a href="/wp-content/uploads/1.jpg">One</a></li>
+      <li><a href="/wp-content/uploads/1.jpg">Duplicate</a></li>
+      <li><a href="/wp-content/uploads/logo.png">Junk</a></li>
+      <li><a href="/read-more/">Text</a></li>
+      <li><a href="https://mycomicsxxx.com/wp-content/uploads/2.webp">Two</a></li>
+    </ul>`;
+  const streamCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://mycomicsxxx.com/eliana-the-elf-3-sedes-ds/");
+    return streamHtml;
+  });
+  const pages = await stream.getStream({
+    link: "https://mycomicsxxx.com/eliana-the-elf-3-sedes-ds/",
+    signal,
+    providerContext: streamCtx.providerContext,
+  });
+  assert.deepEqual(
+    pages.map((p) => p.imageUrl),
+    [
+      "https://mycomicsxxx.com/wp-content/uploads/1.jpg",
+      "https://mycomicsxxx.com/wp-content/uploads/2.webp",
+    ],
+  );
+  assertRequests(streamCtx, signal);
+
+  const fallbackHtml = `
+    <div class="content margin">
+      <img src="https://mycomicsxxx.com/wp-content/uploads/a.jpg">
+      <img src="https://mycomicsxxx.com/wp-content/uploads/b.jpg">
+      <img src="https://other.example/x.jpg">
+    </div>`;
+  const fallbackPages = await stream.getStream({
+    link: "https://mycomicsxxx.com/x/",
+    providerContext: createMockContext(() => fallbackHtml).providerContext,
+  });
+  assert.deepEqual(
+    fallbackPages.map((p) => p.imageUrl),
+    [
+      "https://mycomicsxxx.com/wp-content/uploads/a.jpg",
+      "https://mycomicsxxx.com/wp-content/uploads/b.jpg",
+    ],
+  );
+
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://mycomicsxxx.com/x/",
+        providerContext: createMockContext(() => '<ul class="gallery-comics"></ul>')
+          .providerContext,
+      }),
+    /No reader pages found/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://mycomicsxxx.com/x/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /MyComicsXXX getStream failed/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://mycomicsxxx.com/x/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// GedeComix
+// ---------------------------------------------------------------------------
+
+test("GedeComix lists/sorts/searches and parses article cards", async () => {
+  const posts = load("gedecomix", "posts");
+  const signal = new AbortController().signal;
+  const html = `
+    <article class="mc-card" data-comic="https://gedecomix.com/porncomic/secret-desire-nandof/" data-latest="https://gedecomix.com/porncomic/secret-desire-nandof/7-secret-desire-chapter-7/">
+      <a class="mc-card__cover" href="https://gedecomix.com/porncomic/secret-desire-nandof/"><img class="mc-card__img" src="https://gedecomix.com/static/2026/08/001-21-386x556.webp" alt="Secret"></a>
+      <h3 class="mc-card__title"><a href="/porncomic/secret-desire-nandof/">Secret Desires [NandoF]</a></h3>
+      <span class="mc-card__rating">4.7</span>
+      <div class="mc-card__chapters"><a class="mc-card__chapter" href="https://gedecomix.com/porncomic/secret-desire-nandof/7-secret-desire-chapter-7/">Chapter 7</a></div>
+    </article>
+    <article class="mc-card" data-comic="https://gedecomix.com/porncomic/other/">
+      <h3 class="mc-card__title"><a href="/porncomic/other/">Other Comic</a></h3>
+      <img src="/static/other.webp" alt="Other">
+      <span class="mc-card__rating">N/A</span>
+      <div class="mc-card__chapters"><a class="mc-card__chapter" href="/porncomic/other/3-other-chapter-3/">Chapter 3</a></div>
+    </article>
+    <article class="mc-card" data-comic="/porncomic/secret-desire-nandof/"><h3 class="mc-card__title"><a href="/porncomic/secret-desire-nandof/">Dup</a></h3></article>
+    <article class="mc-card"><h3 class="mc-card__title"><a href="/porncomic/no-title/"></a></h3></article>`;
+  const defaultCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://gedecomix.com/porn-comics/page/2/");
+    return html;
+  });
+  const root = await posts.getPosts({
+    filter: "/",
+    page: 2,
+    signal,
+    providerContext: defaultCtx.providerContext,
+  });
+  assert.equal(root.length, 2);
+  assert.equal(root[0].title, "Secret Desires [NandoF]");
+  assert.equal(root[0].link, "https://gedecomix.com/porncomic/secret-desire-nandof/");
+  assert.equal(root[0].image, "https://gedecomix.com/static/2026/08/001-21.webp");
+  assert.equal(root[0].rating, 4.7);
+  assert.equal(root[0].chapterCount, 7);
+  assert.equal(root[0].tag, "Chapter 7");
+  assert.equal(root[1].title, "Other Comic");
+  assert.equal(root[1].link, "https://gedecomix.com/porncomic/other/");
+  assert.equal(root[1].image, "https://gedecomix.com/static/other.webp");
+  assert.equal(root[1].rating, undefined);
+  assert.equal(root[1].chapterCount, 3);
+  assertRequests(defaultCtx, signal);
+
+  const sortCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://gedecomix.com/porn-comics/page/2/?m_orderby=views");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "/porn-comics/?m_orderby=views",
+        page: 2,
+        providerContext: sortCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const genreCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://gedecomix.com/comics-genre/western/page/3/");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "/comics-genre/western/",
+        page: 3,
+        providerContext: genreCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const searchCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://gedecomix.com/page/2/?s=secret%20desire");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getSearchPosts({
+        searchQuery: "secret desire",
+        page: 2,
+        signal,
+        providerContext: searchCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+  assertRequests(searchCtx, signal);
+
+  const noQueryCtx = createMockContext(() => {
+    throw new Error("empty search must not fetch");
+  });
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: " ",
+      page: 1,
+      providerContext: noQueryCtx.providerContext,
+    }),
+    [],
+  );
+  assert.equal(noQueryCtx.calls.length, 0);
+
+  const errCtx = createMockContext(() => {
+    throw httpError(404, "missing");
+  });
+  await expectReject(
+    () => posts.getPosts({ filter: "/porn-comics/", page: 1, providerContext: errCtx.providerContext }),
+    /GedeComix getPosts failed/i,
+  );
+  await expectReject(
+    () =>
+      posts.getSearchPosts({
+        searchQuery: "x",
+        page: 1,
+        providerContext: errCtx.providerContext,
+      }),
+    /GedeComix getSearchPosts failed/i,
+  );
+
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      posts.getPosts({
+        filter: "/porn-comics/",
+        page: 1,
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+test("GedeComix meta extracts terms/stats/chapters and stream filters reader images", async () => {
+  const meta = load("gedecomix", "meta");
+  const stream = load("gedecomix", "stream");
+  const signal = new AbortController().signal;
+  const detailHtml = `
+    <html><head><meta property="og:image" content="https://gedecomix.com/static/og.webp"></head><body>
+      <h1 id="mc-title">Secret Desires [NandoF]</h1>
+      <img class="mc-hero__img" src="https://gedecomix.com/static/2026/08/001-21-386x556.webp">
+      <span class="mc-tag--status">Completed</span>
+      <span data-mc="avg">4.7</span>
+      <div class="mc-stats">4.7 38 ratings 376.2K total views 376.4K views / month</div>
+      <div class="mc-summary">Summary A real GedeComix synopsis.</div>
+      <dl class="mc-terms">
+        <div class="mc-terms__row"><dt>Genre(s)</dt><dd><a href="/comics-genre/western/">3D</a></dd></div>
+        <div class="mc-terms__row"><dt>Artist(s)</dt><dd><a href="/comics-artist/nandof/">NandoF</a></dd></div>
+        <div class="mc-terms__row"><dt>Tags</dt><dd><a href="/comics-tag/incest/">Incest</a> <a href="/comics-tag/milf/">Milf</a></dd></div>
+      </dl>
+      <a class="mc-chapter__link" href="/porncomic/secret-desire-nandof/2-secret-desire-chapter-2/">Chapter 2</a>
+      <a class="mc-chapter__link" href="/porncomic/secret-desire-nandof/1-secret-desire-chapter-1/">Chapter 1</a>
+      <a class="mc-chapter__link" href="/porncomic/secret-desire-nandof/1-secret-desire-chapter-1/">Chapter 1 duplicate</a>
+    </body></html>`;
+  const metaCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://gedecomix.com/porncomic/secret-desire-nandof/");
+    return detailHtml;
+  });
+  const info = await meta.getMeta({
+    link: "https://gedecomix.com/porncomic/secret-desire-nandof/",
+    signal,
+    providerContext: metaCtx.providerContext,
+  });
+  assert.equal(info.title, "Secret Desires [NandoF]");
+  assert.equal(info.image, "https://gedecomix.com/static/2026/08/001-21.webp");
+  assert.equal(info.author, "NandoF");
+  assert.equal(info.status, "Completed");
+  assert.equal(info.rating, "4.7");
+  assert.equal(info.views, 376200);
+  assert.equal(info.synopsis, "A real GedeComix synopsis.");
+  assert.deepEqual(info.tags, ["3D", "Incest", "Milf"]);
+  assert.deepEqual(
+    info.linkList[0].directLinks.map((l) => [l.title, l.chapterNumber, l.link]),
+    [
+      [
+        "Chapter 1",
+        1,
+        "https://gedecomix.com/porncomic/secret-desire-nandof/1-secret-desire-chapter-1/",
+      ],
+      [
+        "Chapter 2",
+        2,
+        "https://gedecomix.com/porncomic/secret-desire-nandof/2-secret-desire-chapter-2/",
+      ],
+    ],
+  );
+  assertRequests(metaCtx, signal);
+
+  const singleHtml = `
+    <h1 id="mc-title">Standalone</h1>
+    <div class="mc-summary">Summary Only one chapter.</div>`;
+  const single = await meta.getMeta({
+    link: "https://gedecomix.com/porncomic/standalone/",
+    providerContext: createMockContext(() => singleHtml).providerContext,
+  });
+  assert.deepEqual(
+    single.linkList[0].directLinks.map((l) => [l.title, l.chapterNumber, l.link]),
+    [["Standalone", 1, "https://gedecomix.com/porncomic/standalone/"]],
+  );
+
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://gedecomix.com/porncomic/x/",
+        providerContext: createMockContext(() => "<html><body><div>none</div></body></html>")
+          .providerContext,
+      }),
+    /did not contain a title/i,
+  );
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://gedecomix.com/porncomic/x/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /GedeComix getMeta failed/i,
+  );
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://gedecomix.com/porncomic/x/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+
+  const chapterHtml = `
+    <div class="mc-reader">
+      <img class="mc-rpage__img" data-src="https://gedecomix.com/static/WP-manga/data/manga_1/hash/001.webp">
+      <img class="mc-rpage__img" src="https://gedecomix.com/static/WP-manga/data/manga_1/hash/002.webp">
+      <img class="mc-rpage__img" data-src="https://gedecomix.com/static/WP-manga/data/manga_1/hash/001.webp">
+      <img class="mc-rpage__img" src="data:image/gif;base64,AA">
+      <img class="mc-rpage__img" src="https://gedecomix.com/static/gedecomix-logo.webp">
+      <img class="mc-rpage__img" src="https://gedecomix.com/static/site-logo.webp">
+    </div>`;
+  const streamCtx = createMockContext(({ url }) => {
+    assert.equal(
+      url,
+      "https://gedecomix.com/porncomic/secret-desire-nandof/1-secret-desire-chapter-1/",
+    );
+    return chapterHtml;
+  });
+  const pages = await stream.getStream({
+    link: "https://gedecomix.com/porncomic/secret-desire-nandof/1-secret-desire-chapter-1/",
+    signal,
+    providerContext: streamCtx.providerContext,
+  });
+  assert.deepEqual(
+    pages.map((p) => p.imageUrl),
+    [
+      "https://gedecomix.com/static/WP-manga/data/manga_1/hash/001.webp",
+      "https://gedecomix.com/static/WP-manga/data/manga_1/hash/002.webp",
+    ],
+  );
+  assertRequests(streamCtx, signal);
+
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://gedecomix.com/porncomic/x/1-x-chapter-1/",
+        providerContext: createMockContext(() => '<div class="mc-reader"></div>').providerContext,
+      }),
+    /No reader pages found/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://gedecomix.com/porncomic/x/1-x-chapter-1/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /GedeComix getStream failed/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://gedecomix.com/porncomic/x/1-x-chapter-1/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// ILikeComix
+// ---------------------------------------------------------------------------
+
+test("ILikeComix lists/searches/paginates, parses archive and post cards", async () => {
+  const posts = load("ilikecomix", "posts");
+  const signal = new AbortController().signal;
+  const archiveHtml = `
+    <article class="nrn-manga-card">
+      <a class="nrn-card-cover" href="https://ilikecomix.com/western-eroticism/mania-melkor-mancin/">
+        <img class="nrn-card-img" src="https://ilikecomix.com/comic/2026/08/Mania-33-240x360.webp" alt="Mania cover">
+      </a>
+      <h2 class="nrn-card-title"><a href="https://ilikecomix.com/western-eroticism/mania-melkor-mancin/">Mania [Melkor Mancin]</a></h2>
+      <span class="nrn-rating-num">4.4</span>
+    </article>
+    <article class="nrn-manga-card">
+      <a class="nrn-card-cover" href="/3d-cgi-comics/second/"><img class="nrn-card-img" src="/comic/2020/01/second-240x360.webp" alt="Second Comic cover"></a>
+      <span class="nrn-rating-num">N/A</span>
+    </article>
+    <article class="nrn-manga-card">
+      <a class="nrn-card-cover" href="https://ilikecomix.com/western-eroticism/mania-melkor-mancin/"><img class="nrn-card-img" src="https://ilikecomix.com/dup.webp" alt="Dup"></a>
+    </article>`;
+  const archiveCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://ilikecomix.com/c-book/3d-cgi-comics/page/2/");
+    return archiveHtml;
+  });
+  const result = await posts.getPosts({
+    filter: "/c-book/3d-cgi-comics/",
+    page: 2,
+    signal,
+    providerContext: archiveCtx.providerContext,
+  });
+  assert.equal(result.length, 2);
+  assert.equal(result[0].title, "Mania [Melkor Mancin]");
+  assert.equal(result[0].link, "https://ilikecomix.com/western-eroticism/mania-melkor-mancin/");
+  assert.equal(result[0].image, "https://ilikecomix.com/comic/2026/08/Mania-33.webp");
+  assert.equal(result[0].rating, 4.4);
+  assert.equal(result[1].title, "Second Comic");
+  assert.equal(result[1].link, "https://ilikecomix.com/3d-cgi-comics/second/");
+  assert.equal(result[1].image, "https://ilikecomix.com/comic/2020/01/second.webp");
+  assert.equal(result[1].rating, undefined);
+  assertRequests(archiveCtx, signal);
+
+  const defaultCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://ilikecomix.com/c-book/western-eroticism/");
+    return archiveHtml;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "/",
+        page: 1,
+        providerContext: defaultCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const searchHtml = `
+    <article id="post-1" class="post">
+      <h2 class="post-title entry-title"><a href="https://ilikecomix.com/western-eroticism/mania-melkor-mancin/">Mania [Melkor Mancin]</a></h2>
+      <img src="https://ilikecomix.com/comic/2026/08/Mania-33-240x360.webp">
+      <p class="hdp-search-rating"><span class="screen-reader-text">Rated 4.5 out of 5 (45 ratings)</span><span aria-hidden="true">4.5</span></p>
+    </article>
+    <article class="post">
+      <h2 class="entry-title"><a href="/3d-cgi-comics/second/" title="Second Comic">Second Comic</a></h2>
+      <p class="hdp-search-rating">4.2 out of 5</p>
+    </article>`;
+  const searchCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://ilikecomix.com/page/2/?s=mania");
+    return searchHtml;
+  });
+  const searched = await posts.getSearchPosts({
+    searchQuery: "mania",
+    page: 2,
+    signal,
+    providerContext: searchCtx.providerContext,
+  });
+  assert.equal(searched.length, 2);
+  assert.equal(searched[0].title, "Mania [Melkor Mancin]");
+  assert.equal(searched[0].image, "https://ilikecomix.com/comic/2026/08/Mania-33.webp");
+  assert.equal(searched[0].rating, 4.5);
+  assert.equal(searched[1].title, "Second Comic");
+  assert.equal(searched[1].link, "https://ilikecomix.com/3d-cgi-comics/second/");
+  assert.equal(searched[1].rating, 4.2);
+  assertRequests(searchCtx, signal);
+
+  const fallbackCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://ilikecomix.com/?s=mania");
+    return searchHtml;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "/?s=mania",
+        page: 1,
+        providerContext: fallbackCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const noQueryCtx = createMockContext(() => {
+    throw new Error("empty search must not fetch");
+  });
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: "  ",
+      page: 1,
+      providerContext: noQueryCtx.providerContext,
+    }),
+    [],
+  );
+  assert.equal(noQueryCtx.calls.length, 0);
+
+  const errCtx = createMockContext(() => {
+    throw httpError(404, "missing");
+  });
+  await expectReject(
+    () =>
+      posts.getPosts({
+        filter: "/c-book/western-eroticism/",
+        page: 1,
+        providerContext: errCtx.providerContext,
+      }),
+    /ILikeComix getPosts failed/i,
+  );
+  await expectReject(
+    () =>
+      posts.getSearchPosts({
+        searchQuery: "x",
+        page: 1,
+        providerContext: errCtx.providerContext,
+      }),
+    /ILikeComix getSearchPosts failed/i,
+  );
+
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      posts.getPosts({
+        filter: "/c-book/western-eroticism/",
+        page: 1,
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+});
+
+test("ILikeComix meta extracts cover/tags/rating and WMC or single chapters; stream collects pswp pages", async () => {
+  const meta = load("ilikecomix", "meta");
+  const stream = load("ilikecomix", "stream");
+  const signal = new AbortController().signal;
+  const detailHtml = `
+    <html><head><meta name="description" content="An ILikeComix description."><meta property="og:image" content="https://ilikecomix.com/og.jpg"></head><body>
+      <h1 class="post-title entry-title"><a href="https://ilikecomix.com/western-eroticism/mania/">Mania [Melkor Mancin]</a></h1>
+      <div data-post-cover="https://ilikecomix.com/comic/2026/08/Mania-33-240x360.webp"></div>
+      <div class="hdp-post-tags__list"><a href="/comics-tag/bigboobs/">Big Boobs</a><a href="/comics-tag/milf/">Milf</a></div>
+      <span class="post-category"><a href="/c-book/western-eroticism/">Western</a></span>
+      <div class="entry-content">Average 4.6 out of 5 from 12 votes</div>
+      <div class="hdp-wmc">
+        <a class="hdp-wmc__chapter-btn" href="https://ilikecomix.com/western-eroticism/mania/?chapter=ch-2-9671" data-wmc-slug="ch-2-9671" data-wmc-short-title="Chapter 2">2</a>
+        <a class="hdp-wmc__chapter-btn" href="https://ilikecomix.com/western-eroticism/mania/?chapter=ch-1-9670" data-wmc-slug="ch-1-9670" data-wmc-short-title="Chapter 1">1</a>
+      </div>
+    </body></html>`;
+  const metaCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://ilikecomix.com/western-eroticism/mania/");
+    return detailHtml;
+  });
+  const info = await meta.getMeta({
+    link: "https://ilikecomix.com/western-eroticism/mania/",
+    signal,
+    providerContext: metaCtx.providerContext,
+  });
+  assert.equal(info.title, "Mania [Melkor Mancin]");
+  assert.equal(info.image, "https://ilikecomix.com/comic/2026/08/Mania-33.webp");
+  assert.equal(info.rating, "4.6");
+  assert.deepEqual(info.tags, ["Big Boobs", "Milf", "Western"]);
+  assert.equal(info.synopsis, "An ILikeComix description.");
+  assert.deepEqual(
+    info.linkList[0].directLinks.map((l) => [l.title, l.chapterNumber, l.link]),
+    [
+      [
+        "Chapter 1",
+        1,
+        "https://ilikecomix.com/western-eroticism/mania/?chapter=ch-1-9670",
+      ],
+      [
+        "Chapter 2",
+        2,
+        "https://ilikecomix.com/western-eroticism/mania/?chapter=ch-2-9671",
+      ],
+    ],
+  );
+  assertRequests(metaCtx, signal);
+
+  const singleHtml = `
+    <h1 class="post-title entry-title"><a href="https://ilikecomix.com/western-eroticism/long-night/">A Long Night</a></h1>
+    <div data-post-cover="https://ilikecomix.com/comic/2026/11/image001-50.webp"></div>`;
+  const single = await meta.getMeta({
+    link: "https://ilikecomix.com/western-eroticism/long-night/",
+    providerContext: createMockContext(() => singleHtml).providerContext,
+  });
+  assert.equal(single.title, "A Long Night");
+  assert.deepEqual(
+    single.linkList[0].directLinks.map((l) => [l.title, l.chapterNumber, l.link]),
+    [["A Long Night", 1, "https://ilikecomix.com/western-eroticism/long-night/"]],
+  );
+
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://ilikecomix.com/x/",
+        providerContext: createMockContext(
+          () => '<html><body><div class="entry-content">text</div></body></html>',
+        ).providerContext,
+      }),
+    /did not contain a title/i,
+  );
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://ilikecomix.com/x/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /ILikeComix getMeta failed/i,
+  );
+  const controller = new AbortController();
+  controller.abort();
+  const abortCtx = createMockContext(() => {
+    throw new Error("must not fetch after abort");
+  });
+  await expectReject(
+    () =>
+      meta.getMeta({
+        link: "https://ilikecomix.com/x/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
+
+  const streamHtml = `
+    <div class="pswp-gallery">
+      <div class="pswp-gallery__item"><a href="https://ilikecomix.com/comic/2026/08/Mania-1.webp"><img src="https://ilikecomix.com/thumb-1.webp"></a></div>
+      <div class="pswp-gallery__item"><a href="/comic/2026/08/Mania-2.jpg">Two</a></div>
+      <div class="pswp-gallery__item"><a href="https://ilikecomix.com/comic/2026/08/Mania-1.webp">Dup</a></div>
+      <div class="pswp-gallery__item"><a href="https://ilikecomix.com/comic/avatar-1.webp">Avatar</a></div>
+      <div class="pswp-gallery__item"><a href="https://ilikecomix.com/wp-content/logo.png">Logo</a></div>
+      <div class="pswp-gallery__item"><a href="https://ilikecomix.com/read-more/">Not image</a></div>
+    </div>`;
+  const streamCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://ilikecomix.com/western-eroticism/mania/");
+    return streamHtml;
+  });
+  const pages = await stream.getStream({
+    link: "https://ilikecomix.com/western-eroticism/mania/",
+    signal,
+    providerContext: streamCtx.providerContext,
+  });
+  assert.deepEqual(
+    pages.map((p) => p.imageUrl),
+    [
+      "https://ilikecomix.com/comic/2026/08/Mania-1.webp",
+      "https://ilikecomix.com/comic/2026/08/Mania-2.jpg",
+    ],
+  );
+  assertRequests(streamCtx, signal);
+
+  const readingHtml = `
+    <div class="reading-content">
+      <img data-src="https://ilikecomix.com/comic/2026/08/Page-1.webp">
+      <img src="https://ilikecomix.com/comic/icon.png">
+      <img data-src="https://ilikecomix.com/comic/2026/08/Page-2.webp">
+    </div>`;
+  const readingPages = await stream.getStream({
+    link: "https://ilikecomix.com/x/",
+    providerContext: createMockContext(() => readingHtml).providerContext,
+  });
+  assert.deepEqual(
+    readingPages.map((p) => p.imageUrl),
+    [
+      "https://ilikecomix.com/comic/2026/08/Page-1.webp",
+      "https://ilikecomix.com/comic/2026/08/Page-2.webp",
+    ],
+  );
+
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://ilikecomix.com/x/",
+        providerContext: createMockContext(() => '<div class="pswp-gallery"></div>')
+          .providerContext,
+      }),
+    /No reader pages found/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://ilikecomix.com/x/",
+        providerContext: createMockContext(() => {
+          throw httpError(404, "missing");
+        }).providerContext,
+      }),
+    /ILikeComix getStream failed/i,
+  );
+  await expectReject(
+    () =>
+      stream.getStream({
+        link: "https://ilikecomix.com/x/",
+        signal: controller.signal,
+        providerContext: abortCtx.providerContext,
+      }),
+    /aborted/i,
+  );
+  assert.equal(abortCtx.calls.length, 0);
 });
 
 // ---------------------------------------------------------------------------

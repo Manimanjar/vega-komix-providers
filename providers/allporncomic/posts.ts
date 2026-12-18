@@ -7,8 +7,20 @@ import {
   throwIfAborted,
 } from "../http";
 import { throwProviderError } from "../providerErrors";
+import { cleanHighResImageUrl, cleanThumbnailUrl } from "../cleanImage";
+import {
+  ACTIVE_DOMAIN_KEY,
+  ACTIVE_DOMAIN_PREF_KEY,
+  FALLBACK_DOMAIN,
+  PREFERRED_DOMAIN_KEY,
+  PRIMARY_DOMAIN,
+  normalizeDomainBase,
+  resolveDomainPlan,
+  rewriteAllPornComicUrl,
+} from "./settings";
 
-export const BASE_URL = "https://allporncomic.com";
+export const BASE_URL = PRIMARY_DOMAIN;
+export const FALLBACK_BASE_URL = FALLBACK_DOMAIN;
 
 export const BROWSER_HEADERS = {
   "User-Agent":
@@ -19,32 +31,47 @@ export const BROWSER_HEADERS = {
   Referer: `${BASE_URL}/`,
 };
 
+export { cleanHighResImageUrl, cleanThumbnailUrl };
+
+/** Rewrite an AllPornComic link to the currently selected/failover domain. */
+export function rewriteToBaseUrl(rawUrl: string, baseUrl: string): string {
+  return rewriteAllPornComicUrl(rawUrl, baseUrl);
+}
+
+function isCfChallengeHtml(html: string): boolean {
+  if (!html || !html.trim()) return false;
+  return (
+    html.includes("cf-browser-verification") ||
+    html.includes("challenge-running") ||
+    html.includes("Just a moment...") ||
+    html.includes("JavaScript and cookies to continue") ||
+    html.includes("cf-turnstile") ||
+    html.includes("__cf_chl_")
+  );
+}
+
+function shouldFailoverError(error: any, signal?: AbortSignal): boolean {
+  if (signal?.aborted || isAbortError(error, signal)) return false;
+  const status = error?.response?.status;
+  if (typeof status !== "number") return true;
+  return status === 403 || status === 408 || status === 429 || status >= 500;
+}
+
 /**
- * Fetch HTML with an optional Cloudflare WAF challenge fallback via WebView.
- * Timeouts, network failures and aborted requests are never mistaken for a
- * WAF challenge, and a retried response is revalidated before being returned.
+ * Fetch one URL from a specific AllPornComic domain. Challenge handling is
+ * bounded by the caller's shared WebView budget so one request cycle can open
+ * at most one verification WebView across both domains.
  */
-export async function fetchWithWafFallback(
+async function fetchOnBase(
   targetUrl: string,
+  baseUrl: string,
   providerContext: ProviderContext,
-  signal?: AbortSignal,
-  allowWafDialog = false,
+  signal: AbortSignal | undefined,
+  allowWafDialog: boolean,
+  webViewBudget: { used: boolean },
 ): Promise<string> {
-  const fullUrl = resolveUrl(targetUrl, BASE_URL);
+  const fullUrl = rewriteToBaseUrl(targetUrl, baseUrl);
   throwIfAborted(signal);
-
-  const isCfChallenge = (html: string): boolean => {
-    if (!html || !html.trim()) return false;
-    return (
-      html.includes("cf-browser-verification") ||
-      html.includes("challenge-running") ||
-      html.includes("Just a moment...") ||
-      html.includes("Enable JavaScript and cookies to continue") ||
-      html.includes("cf-turnstile") ||
-      html.includes("__cf_chl_")
-    );
-  };
-
   const request = async (
     extraHeaders: Record<string, string> = {},
   ): Promise<string> => {
@@ -52,6 +79,7 @@ export async function fetchWithWafFallback(
       headers: {
         ...BROWSER_HEADERS,
         ...providerContext.commonHeaders,
+        Referer: `${baseUrl.replace(/\/+$/, "")}/`,
         ...extraHeaders,
       },
       signal,
@@ -66,6 +94,10 @@ export async function fetchWithWafFallback(
   };
 
   const solveAndRetry = async (): Promise<string> => {
+    if (!allowWafDialog || webViewBudget.used) {
+      throw new Error(`Cloudflare challenge blocked AllPornComic page ${fullUrl}`);
+    }
+    webViewBudget.used = true;
     throwIfAborted(signal);
     const solved = await providerContext.openWebView(fullUrl, {
       title: "Verifying AllPornComic Access...",
@@ -77,14 +109,14 @@ export async function fetchWithWafFallback(
     });
     throwIfAborted(signal);
     const solvedHtml = typeof solved?.data === "string" ? solved.data : "";
-    if (solvedHtml.trim() && !isCfChallenge(solvedHtml)) {
+    if (solvedHtml.trim() && !isCfChallengeHtml(solvedHtml)) {
       return solvedHtml;
     }
     const retryHtml = await request({
       ...(solved?.userAgent ? { "User-Agent": solved.userAgent } : {}),
       ...(solved?.cookies ? { Cookie: solved.cookies } : {}),
     });
-    if (isCfChallenge(retryHtml)) {
+    if (isCfChallengeHtml(retryHtml)) {
       throw new Error(
         `Cloudflare challenge is still active for AllPornComic page ${fullUrl}`,
       );
@@ -101,24 +133,124 @@ export async function fetchWithWafFallback(
     // Only an explicit Cloudflare/edge block may open the WebView. A missing
     // response (timeout, DNS, socket, abort) is a normal request failure.
     if ((status === 403 || status === 503) && allowWafDialog) {
-      return solveAndRetry();
+      if (!webViewBudget.used) return solveAndRetry();
     }
     throw error;
   }
 
-  if (isCfChallenge(html)) {
+  if (isCfChallengeHtml(html)) {
     if (allowWafDialog) {
-      return solveAndRetry();
+      if (!webViewBudget.used) return solveAndRetry();
+      throw new Error(`Cloudflare challenge blocked AllPornComic page ${fullUrl}`);
     }
-    throw new Error(
-      `Cloudflare challenge blocked AllPornComic page ${fullUrl}`,
-    );
+    throw new Error(`Cloudflare challenge blocked AllPornComic page ${fullUrl}`);
   }
   return html;
 }
 
-import { cleanHighResImageUrl, cleanThumbnailUrl } from "../cleanImage";
-export { cleanHighResImageUrl, cleanThumbnailUrl };
+async function rememberActiveDomain(
+  providerContext: ProviderContext,
+  baseUrl: string,
+): Promise<void> {
+  const kv = providerContext.kvStore;
+  if (!kv) return;
+  try {
+    const current = await kv.get<string>(ACTIVE_DOMAIN_KEY);
+    const preferred =
+      normalizeDomainBase(await kv.get<string>(PREFERRED_DOMAIN_KEY)) || "";
+    const savedPreferred = await kv.get<string>(ACTIVE_DOMAIN_PREF_KEY);
+    if (current !== baseUrl) await kv.set(ACTIVE_DOMAIN_KEY, baseUrl);
+    if (savedPreferred !== preferred) {
+      await kv.set(ACTIVE_DOMAIN_PREF_KEY, preferred);
+    }
+  } catch {
+    // Persisting the last working domain must never break scraping.
+  }
+}
+
+/**
+ * Fetch an AllPornComic URL using the configured manual/automatic domain.
+ * In auto mode the request alternates between both domains on network errors,
+ * WAF challenges, 403/5xx responses and empty responses, and remembers the
+ * working domain via kvStore for future requests.
+ */
+export async function fetchAllPornComicPage(
+  targetUrl: string,
+  providerContext: ProviderContext,
+  signal?: AbortSignal,
+  allowWafDialog = false,
+): Promise<{ html: string; baseUrl: string }> {
+  throwIfAborted(signal);
+  const plan = await resolveDomainPlan(providerContext);
+  const webViewBudget = { used: false };
+  const errors: any[] = [];
+  const tried = new Set<string>();
+
+  for (const baseUrl of plan.candidates) {
+    if (!baseUrl || tried.has(baseUrl)) continue;
+    tried.add(baseUrl);
+    throwIfAborted(signal);
+    try {
+      const html = await fetchOnBase(
+        targetUrl,
+        baseUrl,
+        providerContext,
+        signal,
+        allowWafDialog,
+        webViewBudget,
+      );
+      if (plan.mode === "auto") {
+        await rememberActiveDomain(providerContext, baseUrl);
+      }
+      return { html, baseUrl };
+    } catch (error: any) {
+      if (signal?.aborted || isAbortError(error, signal)) throw error;
+      errors.push(error);
+      if (!shouldFailoverError(error, signal)) throw error;
+    }
+  }
+
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    const messages = errors
+      .map((error) => (error?.message ? String(error.message) : String(error)))
+      .filter(Boolean);
+    throw new Error(
+      messages.join(" | ") || `AllPornComic request failed for ${targetUrl}`,
+    );
+  }
+  throw new Error(`AllPornComic request failed for ${targetUrl}`);
+}
+
+/**
+ * Backwards-compatible helper returning HTML only. When baseUrl is provided,
+ * only that domain is used; otherwise the configured failover logic runs.
+ */
+export async function fetchWithWafFallback(
+  targetUrl: string,
+  providerContext: ProviderContext,
+  signal?: AbortSignal,
+  allowWafDialog = false,
+  baseUrl?: string,
+): Promise<string> {
+  if (baseUrl) {
+    return fetchOnBase(
+      targetUrl,
+      baseUrl,
+      providerContext,
+      signal,
+      allowWafDialog,
+      { used: false },
+    );
+  }
+  const fetched = await fetchAllPornComicPage(
+    targetUrl,
+    providerContext,
+    signal,
+    allowWafDialog,
+  );
+  return fetched.html;
+}
 
 function extractCover(imgEl: any): string {
   const picked = pickImageSource(imgEl);
@@ -137,13 +269,49 @@ function extractCover(imgEl: any): string {
   return "";
 }
 
+function cleanText(value: string): string {
+  return (value || "").replace(/\s+/g, " ").trim();
+}
+
+function isBadgeLink(href: string): boolean {
+  return /\/comic-(?:tag|genre|category|author|artist|release)\//i.test(href);
+}
+
+function pickCardLink($el: any): { linkEl: any; href: string; title: string } {
+  const anchors = $el.find(".post-title a, .item-thumb a, .tab-thumb a");
+  let fallback: any = null;
+
+  for (let i = 0; i < anchors.length; i++) {
+    const a = anchors.eq(i);
+    const href = (a.attr("href") || "").trim();
+    if (!href || isBadgeLink(href)) continue;
+    const text = cleanText(a.text());
+    // Prefer an anchor with meaningful text: some cards put flag/badge
+    // anchors before the real title link inside .post-title.
+    if (text && !/^[\p{Emoji}\u200d\ufe0f\s]+$/u.test(text)) {
+      return { linkEl: a, href, title: text };
+    }
+    if (!fallback) fallback = a;
+  }
+
+  if (!fallback) return { linkEl: null, href: "", title: "" };
+  const href = (fallback.attr("href") || "").trim();
+  const title =
+    cleanText(fallback.attr("title") || "") ||
+    cleanText(fallback.find("img").first().attr("alt") || "") ||
+    cleanText($el.find("img").first().attr("alt") || "") ||
+    cleanText(fallback.text());
+  return { linkEl: fallback, href, title };
+}
+
 /**
- * Parse Madara WordPress comic cards
+ * Parse Madara WordPress comic cards.
  */
 export function parseMadaraPosts(
   html: string,
   cheerio: ProviderContext["cheerio"],
   providerValue = "allporncomic",
+  baseUrl = BASE_URL,
 ): Post[] {
   const $ = cheerio.load(html || "");
   const posts: Post[] = [];
@@ -151,33 +319,27 @@ export function parseMadaraPosts(
 
   $(".page-item-detail, .c-tabs-item__content, .badge-pos-1").each((_, el) => {
     const $el = $(el);
-    const titleLink = $el.find(".post-title a, .item-thumb a").first();
-    const href = titleLink.attr("href")?.trim();
-    const title =
-      titleLink.text().trim() ||
-      titleLink.attr("title")?.trim() ||
-      $el.find(".item-thumb a").attr("title")?.trim() ||
-      $el.find("img").first().attr("alt")?.trim() ||
-      "";
-
+    const picked = pickCardLink($el);
+    const { href, title } = picked;
     if (!href || !title) return;
-    const fullLink = resolveUrl(href, BASE_URL);
+
+    const fullLink = rewriteToBaseUrl(href, baseUrl);
     if (!/^https?:\/\//i.test(fullLink) || seenLinks.has(fullLink)) return;
     seenLinks.add(fullLink);
 
-    const imgEl = $el.find(".item-thumb img, img").first();
+    const imgEl = $el.find(".item-thumb img, .tab-thumb img, img").first();
     const rawImg = extractCover(imgEl);
     const image = rawImg
-      ? cleanThumbnailUrl(resolveUrl(rawImg, BASE_URL))
+      ? cleanThumbnailUrl(rewriteToBaseUrl(rawImg, baseUrl))
       : "";
 
     const latestChapter = $el
-      .find(".list-chapter .chapter-item a")
+      .find(".list-chapter .chapter-item a, .chapter-item a")
       .first()
       .text()
       .trim();
     const rating = $el
-      .find(".mdr-cg-rate, .score.total_votes, .score")
+      .find(".mdr-cg-rate, .score.total_votes, .post-total-rating .score, .score")
       .first()
       .text()
       .trim();
@@ -240,16 +402,17 @@ export async function getPosts({
       safePage,
     );
 
-    const html = await fetchWithWafFallback(
+    const fetched = await fetchAllPornComicPage(
       targetUrl,
       providerContext,
       signal,
       true,
     );
     const posts = parseMadaraPosts(
-      html,
+      fetched.html,
       providerContext.cheerio,
       "allporncomic",
+      fetched.baseUrl,
     );
     if (posts.length > 0) return posts;
 
@@ -267,16 +430,17 @@ export async function getPosts({
             ? `${BASE_URL}/porncomic-category/${slug}/page/${safePage}/`
             : `${BASE_URL}/porncomic-category/${slug}/`;
         // Do not chain a second WebView challenge dialog in one request cycle.
-        const catHtml = await fetchWithWafFallback(
+        const catFetched = await fetchAllPornComicPage(
           catUrl,
           providerContext,
           signal,
           false,
         );
         const catPosts = parseMadaraPosts(
-          catHtml,
+          catFetched.html,
           providerContext.cheerio,
           "allporncomic",
+          catFetched.baseUrl,
         );
         if (catPosts.length > 0) return catPosts;
       } catch (error) {
@@ -291,16 +455,17 @@ export async function getPosts({
         safePage > 1
           ? `${BASE_URL}/page/${safePage}/?s=${encodeURIComponent(searchTerm)}&post_type=wp-manga`
           : `${BASE_URL}/?s=${encodeURIComponent(searchTerm)}&post_type=wp-manga`;
-      const searchHtml = await fetchWithWafFallback(
+      const searchFetched = await fetchAllPornComicPage(
         searchFallbackUrl,
         providerContext,
         signal,
         false,
       );
       const searchPosts = parseMadaraPosts(
-        searchHtml,
+        searchFetched.html,
         providerContext.cheerio,
         "allporncomic",
+        searchFetched.baseUrl,
       );
       if (searchPosts.length > 0) return searchPosts;
       if (categoryError) throw categoryError;
@@ -338,16 +503,17 @@ export async function getSearchPosts({
         )}&post_type=wp-manga`;
 
   try {
-    const html = await fetchWithWafFallback(
+    const fetched = await fetchAllPornComicPage(
       targetUrl,
       providerContext,
       signal,
       true,
     );
     return parseMadaraPosts(
-      html,
+      fetched.html,
       providerContext.cheerio,
       "allporncomic",
+      fetched.baseUrl,
     );
   } catch (error) {
     if (signal?.aborted || isAbortError(error, signal)) throw error;
