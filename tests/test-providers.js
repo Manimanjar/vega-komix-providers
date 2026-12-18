@@ -194,7 +194,7 @@ test("new comic providers expose verified Family and Incest filters", () => {
     erofus: { incest: "search:incest", family: "search:family" },
     svscomics: { incest: "/tags/incest/", family: "/tags/family/" },
     myhentaicomics: { incest: "search:incest", family: "/gallery/category/2094" },
-    mycomicsxxx: { incest: "/tag/incest/", family: "/tag/family/" },
+    mycomicsxxx: { incest: "/tag/incest/", family: "search:family" },
     gedecomix: { incest: "/comics-tag/incest/", family: "/comics-tag/family/" },
     ilikecomix: { incest: "/comics-tag/incest/", family: "/comics-tag/family/" },
   };
@@ -1770,7 +1770,7 @@ test("MultPorn stream prefers Juicebox largeImageURL, falls back to full-size DO
 // NovelCrow
 // ---------------------------------------------------------------------------
 
-test("NovelCrow lists, paginates, parses Madara cards and stops repeating search pages", async () => {
+test("NovelCrow lists, paginates, parses Madara cards and search pages", async () => {
   const posts = load("novelcrow", "posts");
   const signal = new AbortController().signal;
   const html = `
@@ -1853,17 +1853,37 @@ test("NovelCrow lists, paginates, parses Madara cards and stops repeating search
   );
   assertRequests(familyCtx, signal);
 
-  const noRequestCtx = createMockContext(() => {
-    throw new Error("search page 2 must not hit the site");
+  const searchPage2Ctx = createMockContext(({ url }) => {
+    assert.equal(url, "https://novelcrow.com/page/2/?s=mania&post_type=wp-manga");
+    return html;
   });
-  assert.deepEqual(
-    await posts.getSearchPosts({
-      searchQuery: "mania",
-      page: 2,
-      providerContext: noRequestCtx.providerContext,
-    }),
-    [],
+  assert.equal(
+    (
+      await posts.getSearchPosts({
+        searchQuery: "mania",
+        page: 2,
+        providerContext: searchPage2Ctx.providerContext,
+      })
+    ).length,
+    2,
   );
+  const searchFilterPage2Ctx = createMockContext(({ url }) => {
+    assert.equal(url, "https://novelcrow.com/page/2/?s=family&post_type=wp-manga");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "search:family",
+        page: 2,
+        providerContext: searchFilterPage2Ctx.providerContext,
+      })
+    ).length,
+    2,
+  );
+  const noRequestCtx = createMockContext(() => {
+    throw new Error("empty search must not hit the site");
+  });
   assert.deepEqual(
     await posts.getSearchPosts({
       searchQuery: "   ",
@@ -1918,7 +1938,8 @@ test("NovelCrow meta sorts chapters, falls back to AJAX and stream filters reade
       <div class="post-title"><h1>Hell Match</h1></div>
       <div class="summary_image"><img data-src="https://cdn.novelcrow.com/cover.jpg"></div>
       <div class="description-summary"><div class="summary__content">A real synopsis.</div></div>
-      <span class="score">4.4</span>
+      <span class="score">0</span>
+      <span id="averagerate" property="ratingValue">4.4</span>
       <div class="genres-content"><a href="/genre/western/">Western</a><a href="/genre/anal/">Anal</a></div>
       <div class="post-content_item"><div class="summary-heading">Artists</div><div class="summary-content">Jane Doe</div></div>
       <div class="post-content_item"><div class="summary-heading">Status</div><div class="summary-content">OnGoing</div></div>
@@ -2174,7 +2195,7 @@ test("IMHentai lists, paginates categories/search and parses gallery thumbs", as
   assertRequests(multiCtx, signal);
 
   const searchCtx = createMockContext(({ url }) => {
-    assert.equal(url, "https://imhentai.xxx/search/?q=dragon%20ball&page=2");
+    assert.equal(url, "https://imhentai.xxx/search/?key=dragon%20ball&page=2");
     return html;
   });
   assert.equal(
@@ -2738,7 +2759,8 @@ test("SVSComics lists/paginates, parses movie items and searches", async () => {
   assert.equal(result[0].link, "https://read.svscomics.com/mega-milk-drah-navlag-743/");
   assert.equal(result[0].image, "https://read.svscomics.com/uploads/posts/2026-02/cover.webp");
   assert.equal(result[0].views, 45423);
-  assert.equal(result[0].rating, 22);
+  assert.equal(result[0].rating, undefined);
+  assert.equal(result[0].cornerTag, undefined);
   assert.equal(result[1].title, "Second Comic");
   assert.equal(result[1].views, 1200);
   assert.equal(result[1].rating, undefined);
@@ -2859,7 +2881,7 @@ test("SVSComics meta extracts details and scoped chapters; stream collects galle
   assert.equal(info.title, "Eric's Dream");
   assert.equal(info.image, "https://read.svscomics.com/uploads/posts/cover.webp");
   assert.equal(info.author, "corruption3dx");
-  assert.equal(info.rating, "15");
+  assert.equal(info.rating, undefined);
   assert.equal(info.views, 12345);
   assert.equal(info.synopsis, "A real synopsis.");
   assert.deepEqual(info.tags, ["dildo", "lesbian"]);
@@ -3255,6 +3277,44 @@ test("MyHentaiComics meta converts covers and stream builds padded original page
   assert.equal(showPages.length, 12);
   assert.equal(showCtx.calls[0].url, "https://myhentaicomics.com/gallery/thumbnails/65281");
 
+  const suffixedDetail = `
+    <div class="comic-cover"><img src="https://cdn.myhentaicomics.com/mhc/images/Incestibles/thumbnail/001_002.jpg?23"></div>
+    <div class="comic-description"><h1>Incestibles</h1><div>Pages: 3</div></div>`;
+  const suffixedCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://myhentaicomics.com/gallery/thumbnails/15424");
+    return suffixedDetail;
+  });
+  const suffixedInfo = await meta.getMeta({
+    link: "https://myhentaicomics.com/gallery/thumbnails/15424",
+    providerContext: suffixedCtx.providerContext,
+  });
+  assert.equal(
+    suffixedInfo.image,
+    "https://cdn.myhentaicomics.com/mhc/images/Incestibles/original/001_002.jpg?23",
+  );
+  assert.equal(suffixedInfo.pages, 3);
+  const suffixedCtx2 = createMockContext(({ url }) => {
+    assert.equal(url, "https://myhentaicomics.com/gallery/thumbnails/15424");
+    return suffixedDetail;
+  });
+  const suffixedPages = await stream.getStream({
+    link: "https://myhentaicomics.com/gallery/thumbnails/15424",
+    providerContext: suffixedCtx2.providerContext,
+  });
+  assert.equal(suffixedPages.length, 3);
+  assert.equal(
+    suffixedPages[0].imageUrl,
+    "https://cdn.myhentaicomics.com/mhc/images/Incestibles/original/001_002.jpg?23",
+  );
+  assert.equal(
+    suffixedPages[1].imageUrl,
+    "https://cdn.myhentaicomics.com/mhc/images/Incestibles/original/002_002.jpg?23",
+  );
+  assert.equal(
+    suffixedPages[2].imageUrl,
+    "https://cdn.myhentaicomics.com/mhc/images/Incestibles/original/003_002.jpg?23",
+  );
+
   const viewerDetail = `
     <div class="comic-cover"><img src="https://cdn.myhentaicomics.com/odd/cover.jpg"></div>
     <div class="comic-description">Pages: 3</div>`;
@@ -3342,6 +3402,7 @@ test("MyComicsXXX lists/paginates/search and parses card boxes", async () => {
   const posts = load("mycomicsxxx", "posts");
   const signal = new AbortController().signal;
   const html = `
+    <h2 class="cards-text">Search: family</h2>
     <ul class="cards">
       <li class="card-box">
         <a class="card-category" href="https://mycomicsxxx.com/category/slug/">Slug</a>
@@ -3403,6 +3464,34 @@ test("MyComicsXXX lists/paginates/search and parses card boxes", async () => {
       })
     ).length,
     2,
+  );
+
+  const searchFilterCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://mycomicsxxx.com/page/2/?s=family");
+    return html;
+  });
+  assert.equal(
+    (
+      await posts.getPosts({
+        filter: "search:family",
+        page: 2,
+        providerContext: searchFilterCtx.providerContext,
+      })
+    ).length,
+    2,
+  );
+
+  const searchOverflowCtx = createMockContext(({ url }) => {
+    assert.equal(url, "https://mycomicsxxx.com/page/3/?s=family");
+    return '<h2 class="cards-text">Latest</h2><ul class="cards"><li class="card-box">home</li></ul>';
+  });
+  assert.deepEqual(
+    await posts.getSearchPosts({
+      searchQuery: "family",
+      page: 3,
+      providerContext: searchOverflowCtx.providerContext,
+    }),
+    [],
   );
 
   const searchCtx = createMockContext(({ url }) => {
@@ -4091,7 +4180,12 @@ test("ILikeComix meta extracts cover/tags/rating and WMC or single chapters; str
       <div data-post-cover="https://ilikecomix.com/comic/2026/08/Mania-33-240x360.webp" data-comic-cover="https://ilikecomix.com/comic/2026/08/Mania-33.webp"></div>
       <div class="hdp-post-tags__list"><a href="/comics-tag/bigboobs/">Big Boobs</a><a href="/comics-tag/milf/">Milf</a></div>
       <span class="post-category"><a href="/c-book/western-eroticism/">Western</a></span>
-      <div class="entry-content">Average 4.6 out of 5 from 12 votes</div>
+      <div class="entry-content">
+        <div class="mrs-bar">
+          <div class="kjpvc-counter" data-post-id="1140559"><span class="kjpvc-count">18.9K</span> <span class="kjpvc-label">views</span></div>
+        </div>
+        Average 4.6 out of 5 from 12 votes
+      </div>
       <div class="hdp-wmc">
         <a class="hdp-wmc__chapter-btn" href="https://ilikecomix.com/western-eroticism/mania/?chapter=ch-2-9671" data-wmc-slug="ch-2-9671" data-wmc-short-title="Chapter 2">2</a>
         <a class="hdp-wmc__chapter-btn" href="https://ilikecomix.com/western-eroticism/mania/?chapter=ch-1-9670" data-wmc-slug="ch-1-9670" data-wmc-short-title="Chapter 1">1</a>
@@ -4109,6 +4203,7 @@ test("ILikeComix meta extracts cover/tags/rating and WMC or single chapters; str
   assert.equal(info.title, "Mania [Melkor Mancin]");
   assert.equal(info.image, "https://ilikecomix.com/comic/2026/08/Mania-33.webp");
   assert.equal(info.rating, "4.6");
+  assert.equal(info.views, 18900);
   assert.deepEqual(info.tags, ["Big Boobs", "Milf", "Western"]);
   assert.equal(info.synopsis, "An ILikeComix description.");
   assert.deepEqual(
@@ -4140,6 +4235,23 @@ test("ILikeComix meta extracts cover/tags/rating and WMC or single chapters; str
     single.linkList[0].directLinks.map((l) => [l.title, l.chapterNumber, l.link]),
     [["A Long Night", 1, "https://ilikecomix.com/western-eroticism/long-night/"]],
   );
+  assert.equal(single.rating, undefined);
+  assert.equal(single.views, undefined);
+
+  const mrsHtml = `
+    <h1 class="post-title entry-title"><a href="https://ilikecomix.com/western-eroticism/mrs/">Mrs Rating</a></h1>
+    <div data-comic-cover="https://ilikecomix.com/comic/mrs.webp"></div>
+    <div class="entry-content">
+      <p class="mrs__summary">
+        <span class="mrs__sr" data-mrs-sr>Average 4.8 out of 5 from 5 votes</span>
+        <span class="mrs__avg" aria-hidden="true"><strong data-mrs-avg>4.8</strong>/5</span>
+      </p>
+    </div>`;
+  const mrsInfo = await meta.getMeta({
+    link: "https://ilikecomix.com/western-eroticism/mrs/",
+    providerContext: createMockContext(() => mrsHtml).providerContext,
+  });
+  assert.equal(mrsInfo.rating, "4.8");
 
   await expectReject(
     () =>

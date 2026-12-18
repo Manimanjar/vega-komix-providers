@@ -75,6 +75,10 @@ function searchUrl(query: string, page: number): string {
     : `${BASE_URL}/?s=${encoded}`;
 }
 
+function isSearchResultsPage(html: string): boolean {
+  return /<h2[^>]*class=["'][^"']*\bcards-text\b[^"']*["'][^>]*>\s*Search\s*:/i.test(html);
+}
+
 export async function getPosts({
   filter = "/",
   page = 1,
@@ -88,7 +92,16 @@ export async function getPosts({
 }): Promise<Post[]> {
   try {
     const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
-    const html = await fetchHtml(listUrl(filter, safePage), providerContext, signal);
+    const rawFilter = cleanText(filter || "") || "/";
+    if (rawFilter.startsWith("search:")) {
+      const query = rawFilter.slice(7).trim();
+      if (!query) return [];
+      const html = await fetchHtml(searchUrl(query, safePage), providerContext, signal);
+      // WordPress redirects search pages past the last page to the home page.
+      if (safePage > 1 && isSearchResultsPage(html) === false) return [];
+      return parseCards(html, providerContext.cheerio, "mycomicsxxx", BASE_URL);
+    }
+    const html = await fetchHtml(listUrl(rawFilter, safePage), providerContext, signal);
     return parseCards(html, providerContext.cheerio, "mycomicsxxx", BASE_URL);
   } catch (error) {
     if (signal?.aborted || isAbortError(error, signal)) throw error;
@@ -112,6 +125,7 @@ export async function getSearchPosts({
   try {
     const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
     const html = await fetchHtml(searchUrl(query, safePage), providerContext, signal);
+    if (safePage > 1 && isSearchResultsPage(html) === false) return [];
     return parseCards(html, providerContext.cheerio, "mycomicsxxx", BASE_URL);
   } catch (error) {
     if (signal?.aborted || isAbortError(error, signal)) throw error;

@@ -147,9 +147,23 @@ export async function getMeta({
       cleanText($(".author-content a").first().text()) ||
       "NovelCrow";
     const status = rowValue($, /status/i) || undefined;
-    const ratingText =
-      cleanText($(".post-content_item .score, .score").first().text()) ||
-      rowValue($, /rating/i);
+    let ratingText = "";
+    for (const selector of [
+      "#averagerate",
+      '[property="ratingValue"]',
+      ".post-total-rating .score",
+      ".post-content_item .score",
+      ".score",
+    ]) {
+      const el = $(selector).first();
+      if (!el.length) continue;
+      const value = cleanText(el.text());
+      if (value) {
+        ratingText = value;
+        break;
+      }
+    }
+    ratingText = ratingText || rowValue($, /rating/i);
     const ratingMatch = ratingText.match(/(\d+(?:\.\d+)?)/);
     const rating = ratingMatch ? ratingMatch[1] : undefined;
 

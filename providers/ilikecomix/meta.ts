@@ -9,15 +9,60 @@ import {
 
 export const BASE_URL = "https://ilikecomix.com";
 
-function parseRatingFromContent($: any): string | undefined {
+function parseRatingText(text: string): string | undefined {
+  const cleaned = cleanText(text);
+  const match =
+    cleaned.match(/Average\s+(\d+(?:\.\d+)?)\s+out of 5/i) ||
+    cleaned.match(/rated\s+(\d+(?:\.\d+)?)\s+out of 5/i) ||
+    cleaned.match(/(\d+(?:\.\d+)?)\s+out of 5/i) ||
+    cleaned.match(/^(\d+(?:\.\d+)?)(?:\s*\/\s*5)?$/);
+  return match ? match[1] : undefined;
+}
+
+function parseRating($: any): string | undefined {
+  const selectors = [
+    ".mrs__sr[data-mrs-sr]",
+    ".entry-content .mrs__sr",
+    ".mrs__sr",
+    "[data-mrs-avg]",
+    ".mrs__avg strong",
+    ".mrs__avg",
+  ];
+  for (const selector of selectors) {
+    const el = $(selector).first();
+    if (!el.length) continue;
+    const parsed = parseRatingText(el.text());
+    if (parsed) return parsed;
+  }
   const clone = $(".entry-content, #content").first().clone();
   clone.find("script, style, ins, iframe").remove();
-  const text = cleanText(clone.text());
-  const match =
-    text.match(/Average\s+(\d+(?:\.\d+)?)\s+out of 5/i) ||
-    text.match(/rated\s+(\d+(?:\.\d+)?)\s+out of 5/i) ||
-    text.match(/(\d+(?:\.\d+)?)\s+out of 5/i);
-  return match ? match[1] : undefined;
+  return parseRatingText(clone.text());
+}
+
+function parseCount(text: string): number | undefined {
+  const match = cleanText(text).match(/([\d.,]+)\s*([kKmM]?)/);
+  if (!match) return undefined;
+  let value = parseFloat(match[1].replace(/,/g, ""));
+  if (!Number.isFinite(value)) return undefined;
+  const suffix = match[2].toUpperCase();
+  if (suffix === "K") value *= 1000;
+  else if (suffix === "M") value *= 1000000;
+  return Math.round(value);
+}
+
+function parseViews($: any): number | undefined {
+  const countEl = $(
+    ".entry-content .kjpvc-counter .kjpvc-count, .kjpvc-counter .kjpvc-count",
+  ).first();
+  if (countEl.length) {
+    const count = parseCount(countEl.text());
+    if (count !== undefined) return count;
+  }
+  const counter = $(".entry-content .kjpvc-counter, .kjpvc-counter").first();
+  if (!counter.length) return undefined;
+  const text = cleanText(counter.text());
+  const match = text.match(/([\d.,]+\s*[kKmM]?)\s*views?/i);
+  return match ? parseCount(match[1]) : undefined;
 }
 
 interface Chapter {
@@ -106,7 +151,8 @@ export async function getMeta({
       },
     );
 
-    const rating = parseRatingFromContent($);
+    const rating = parseRating($);
+    const views = parseViews($);
     const chapters = collectChapters($, fullUrl, title);
     const directLinks: NonNullable<Link["directLinks"]> = chapters.map(
       (chapter, index) => ({
@@ -129,6 +175,7 @@ export async function getMeta({
       author: "ILikeComix",
       tags,
       rating,
+      views,
       totalChapters: directLinks.length,
       linkList: [{ title: "Chapters", directLinks }],
       chapters: directLinks.map((entry) => ({

@@ -177,7 +177,7 @@ export async function getSearchPosts({
   if (!query) return [];
   try {
     const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
-    const url = `${BASE_URL}/search/?q=${encodeURIComponent(query)}${safePage > 1 ? `&page=${safePage}` : ""}`;
+    const url = `${BASE_URL}/search/?key=${encodeURIComponent(query)}${safePage > 1 ? `&page=${safePage}` : ""}`;
     const html = await fetchHtml(url, providerContext, signal);
     return parseThumbs(html, providerContext.cheerio, "imhentai", BASE_URL);
   } catch (error) {

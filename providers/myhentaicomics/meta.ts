@@ -51,7 +51,7 @@ export async function getMeta({
         "",
       BASE_URL,
     );
-    if (/\/thumbnail\/\d+\./i.test(image)) {
+    if (/\/thumbnail\//i.test(image)) {
       image = image.replace(/\/thumbnail\//i, "/original/");
     }
 

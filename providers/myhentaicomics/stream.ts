@@ -13,10 +13,6 @@ export const BASE_URL = "https://myhentaicomics.com";
 
 const IMAGE_EXT = /\.(?:jpe?g|png|webp|gif)(?:\?|$)/i;
 
-function padPage(num: number): string {
-  return String(num).padStart(3, "0");
-}
-
 function parsePages($: any): number | undefined {
   const match = cleanText($(".comic-description").text()).match(/Pages?\s*:\s*(\d+)/i);
   if (!match) return undefined;
@@ -27,15 +23,17 @@ function parsePages($: any): number | undefined {
 function buildFromCover(coverUrl: string, pages: number): string[] {
   const cleaned = coverUrl.trim();
   const match = cleaned.match(
-    /^(https?:\/\/.+?)\/(?:thumbnail|original)\/(\d+)\.(jpe?g|png|webp|gif)(\?[^#]*)?$/i,
+    /^(https?:\/\/.+?)\/(?:thumbnail|original)\/(\d+)((?:[_-]\d+)?)\.(jpe?g|png|webp|gif)(\?[^#]*)?$/i,
   );
   if (!match) return [];
   const prefix = `${match[1]}/original/`;
-  const ext = match[3];
-  const query = match[4] || "";
+  const width = match[2].length;
+  const suffix = match[3] || "";
+  const ext = match[4];
+  const query = match[5] || "";
   const images: string[] = [];
   for (let i = 1; i <= pages; i++) {
-    images.push(`${prefix}${padPage(i)}.${ext}${query}`);
+    images.push(`${prefix}${String(i).padStart(width, "0")}${suffix}.${ext}${query}`);
   }
   return images;
 }
